@@ -1,0 +1,586 @@
+---
+import "../styles/global.css";
+import AppMock from "../components/AppMock.astro";
+import Face from "../components/Face.astro";
+
+const title = "Eva — Private AI bots, each with its own computer";
+const description =
+  "Eva runs every AI bot in its own sandboxed Linux computer, on macOS and Linux. Bots can use the internet, but never see your files, your network or each other. Open source by Hexopan Lab.";
+const repo = "https://github.com/Hexopan-Lab/eva";
+const releases = `${repo}/releases`;
+const sponsor = "https://github.com/sponsors/Hexopan-Lab";
+// The site lives under a sub-path (astro.config.mjs `base`): every local link goes through it.
+const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
+const local = (path: string) => base + path;
+const pageURL = new URL(base, Astro.site);
+
+const themes = [
+  { id: "obsidian", name: "Obsidian", bg: "#0a0a0b", side: "#0d0d0f", surface: "#141416", accent: "#ffffff", glow: "#00e5ff", fg: "#ededef" },
+  { id: "crystal", name: "Crystal", bg: "#fafafa", side: "#f5f5f6", surface: "#ffffff", accent: "#0a0a0a", glow: "#0891b2", fg: "#111827" },
+  { id: "midnight", name: "Midnight", bg: "#0b1020", side: "#0e1428", surface: "#141b33", accent: "#7aa2ff", glow: "#60a5fa", fg: "#e6eaf5" },
+  { id: "ember", name: "Ember", bg: "#14100d", side: "#18130f", surface: "#201914", accent: "#f59e0b", glow: "#fb923c", fg: "#f3eae0" },
+  { id: "sand", name: "Sand", bg: "#faf7f2", side: "#f3eee6", surface: "#fffdf9", accent: "#c2410c", glow: "#c2410c", fg: "#2b2118" },
+];
+
+const features = [
+  {
+    title: "A computer per bot",
+    body: "Debian Linux of its own: a virtual machine with its own kernel on the Mac, a locked-down container on Linux. Its own disk, network and firewall. New bots start in seconds.",
+    icon: "M4 5h16v11H4zM8 20h8M12 16v4",
+    wide: true,
+  },
+  {
+    title: "Root inside, walls outside",
+    body: "Bots install anything with apt-get or pip — but have no power over networking, mounts or the kernel.",
+    icon: "M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z",
+  },
+  {
+    title: "You approve what matters",
+    body: "Ask first, Balanced or Autonomous. Risky actions arrive as Approve / Deny cards, with a notification if Eva is in the background.",
+    icon: "M9 12l2 2 4-4M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z",
+  },
+  {
+    title: "Snapshots in an instant",
+    body: "/snapshot saves a bot's whole computer, /rollback takes it back. Duplicate copies a bot, files and programs included.",
+    icon: "M4 7h16M4 12h16M4 17h10",
+  },
+  {
+    title: "Everything in the open",
+    body: "Every command streams into the chat as a terminal block, and each bot keeps an activity log of messages, tools, approvals and files.",
+    icon: "M4 6l5 5-5 5M12 18h8",
+    wide: true,
+  },
+  {
+    title: "Any model, keys stay home",
+    body: "Sign in from the bot's terminal (Claude Code, Codex…), or pick Claude, OpenAI, Gemini, Groq, OpenRouter or Ollama in Eva. Real keys never enter a bot: Eva adds them on the way out.",
+    icon: "M15 7a4 4 0 1 1-3.9 4.9L4 19v-3l2-2h2v-2h2l1.1-1.1A4 4 0 0 1 15 7z",
+  },
+  {
+    title: "Files only when you choose",
+    body: "Drop files into a bot's ~/inbox. Whatever it saves to ~/outbox shows up with a Download button.",
+    icon: "M12 4v12m0 0l-4-4m4 4l4-4M5 20h14",
+  },
+  {
+    title: "A terminal into any bot",
+    body: "A root shell in a running bot's computer, with the same limits as the bot itself. Every session is logged.",
+    icon: "M4 5h16v14H4zM7 10l3 2-3 2M12 15h4",
+  },
+  {
+    title: "Native, quiet, open",
+    body: "SwiftUI on Apple silicon with a living face in the menu bar; its own window and tray icon on Linux. Nothing left running after you quit — and every line is open source.",
+    icon: "M12 3v3M12 18v3M3 12h3M18 12h3M6 6l2 2M16 16l2 2M6 18l2-2M16 8l2-2",
+    wide: true,
+  },
+];
+
+const blocked = [
+  ["Your computer", "loopback and the host"],
+  ["Your home network", "10/8 · 172.16/12 · 192.168/16"],
+  ["Other bots", "every private range"],
+  ["Link-local & special", "169.254/16 · 100.64/10 · multicast"],
+  ["IPv6", "turned off"],
+];
+
+const faqs = [
+  {
+    q: "Do I need an API key?",
+    a: "No. By default each bot signs in with its own login from its terminal: run claude and log in, and the login lives on that bot's disk. You can also add an API key (Claude, OpenAI, Gemini, Groq, Grok, DeepSeek, Mistral, OpenRouter or any OpenAI-compatible server) or point a bot at Ollama. Keys stay on your computer: a bot only ever holds a stand-in key that Eva swaps for the real one.",
+  },
+  {
+    q: "Can a bot see my files?",
+    a: "No. None of your folders is ever shared into a bot. The only way in is a file you drop into its ~/inbox, and the only way out is its ~/outbox, which you download from on purpose.",
+  },
+  {
+    q: "How is Eva on Linux different from the Mac?",
+    a: "Same bots, same rules, same app. On the Mac each bot is a virtual machine with its own kernel; on Linux it is a Podman or Docker container with every dangerous Linux power removed, IPv6 off and the firewall applied from a separate, pristine helper before the bot runs. Containers share your kernel, so they are a thinner wall than a VM; rootless Podman keeps even an escaped bot inside your own user.",
+  },
+  {
+    q: "Is Eva open source?",
+    a: "Yes. Eva is open source by Hexopan Lab. Read the code, report issues and send pull requests on GitHub.",
+  },
+  {
+    q: "What if a bot breaks its own computer?",
+    a: "Roll back to a snapshot, or use Repair Computer, which moves the bot's home folder to a fresh computer and keeps the old one as a snapshot. The firewall is restored from a read-only copy on every boot, even if the bot rewrote its own tools as root.",
+  },
+  {
+    q: "Do bots keep running when I close Eva?",
+    a: "Closing the window keeps them working — their face in the menu bar (or the tray on Linux) shows they're alive. Quitting Eva shuts every bot computer down, even if Eva is killed. Nothing runs in the background without Eva.",
+  },
+  {
+    q: "What does a bot run?",
+    a: "Hermes Agent by Nous Research, which learns reusable skills and keeps long-term memory on the bot's own disk. It has its own scheduler, so you can simply ask a bot to do things later or on repeat.",
+  },
+];
+
+const steps = [
+  { n: "01", title: "Create a bot", body: "Start from Personal Assistant, Software Engineer, Research Scout, Writer & Editor — or a blank one." },
+  { n: "02", title: "Give it a model", body: "Open its terminal and run claude to log in — or pick a provider or Ollama in Eva's settings." },
+  { n: "03", title: "Hand it work", body: "Chat. Watch it run commands in its own computer, approve what matters, and download the results." },
+];
+---
+<!doctype html>
+<html lang="en" data-theme="obsidian">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={new URL(local("blog/eva/images/01-eva-chat.png"), Astro.site)} />
+    <meta property="og:url" content={pageURL} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="canonical" href={pageURL} />
+    <meta name="theme-color" content="#0a0a0b" />
+    <link rel="icon" type="image/png" href={local("favicon.png")} />
+    <link rel="apple-touch-icon" href={local("apple-touch-icon.png")} />
+    <script is:inline>
+      // Apply the saved theme before first paint, so the page never flashes.
+      try {
+        const saved = localStorage.getItem("eva-theme");
+        const prefersLight = matchMedia("(prefers-color-scheme: light)").matches;
+        document.documentElement.dataset.theme = saved || (prefersLight ? "crystal" : "obsidian");
+      } catch {}
+    </script>
+  </head>
+  <body class="min-h-dvh overflow-x-hidden">
+    <a href="#main" class="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-surface focus:px-3 focus:py-2">Skip to content</a>
+
+    <!-- Navigation -->
+    <header class="fixed inset-x-0 top-0 z-40 border-b border-line bg-bg/70 backdrop-blur-xl">
+      <nav class="mx-auto flex h-16 max-w-6xl items-center gap-6 px-4 sm:px-6" aria-label="Main">
+        <a href="#top" class="flex items-center gap-2.5 font-semibold tracking-tight text-fg">
+          <img src={local("logo.png")} alt="" width="28" height="28" class="size-7" />
+          Eva
+        </a>
+        <div class="ml-auto hidden items-center gap-7 text-sm text-fg-2 md:flex">
+          <a class="transition hover:text-fg" href="#features">Features</a>
+          <a class="transition hover:text-fg" href="#isolation">Isolation</a>
+          <a class="transition hover:text-fg" href="#linux">Linux</a>
+          <a class="transition hover:text-fg" href="#themes">Themes</a>
+          <a class="transition hover:text-fg" href="#faq">FAQ</a>
+          <a class="transition hover:text-fg" href={local("blog/eva/")}>Blog</a>
+          <a class="flex items-center gap-1.5 transition hover:text-fg" href={sponsor}><svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></svg> Sponsor</a>
+          <a class="flex items-center gap-1.5 transition hover:text-fg" href={repo}><svg class="size-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 0 0-3.2 19.5c.5.1.7-.2.7-.5v-1.7c-2.8.6-3.4-1.3-3.4-1.3-.5-1.2-1.1-1.5-1.1-1.5-.9-.6.1-.6.1-.6 1 .1 1.6 1 1.6 1 .9 1.6 2.4 1.1 3 .9.1-.7.4-1.1.6-1.4-2.2-.3-4.6-1.1-4.6-5 0-1.1.4-2 1-2.7-.1-.3-.4-1.3.1-2.7 0 0 .8-.3 2.8 1a9.6 9.6 0 0 1 5 0c1.9-1.3 2.8-1 2.8-1 .5 1.4.2 2.4.1 2.7.6.7 1 1.6 1 2.7 0 3.9-2.4 4.7-4.6 5 .4.3.7.9.7 1.9V21c0 .3.2.6.7.5A10 10 0 0 0 12 2z"/></svg> GitHub</a>
+        </div>
+        <a href="#install" class="btn-primary ml-auto !px-3.5 !py-2 !text-sm md:ml-0">Get Eva</a>
+      </nav>
+    </header>
+
+    <main id="main">
+      <!-- Hero -->
+      <section id="top" class="relative isolate px-4 pt-32 sm:px-6 sm:pt-40">
+        <div class="grid-bg pointer-events-none absolute inset-0 -z-10"></div>
+        <div
+          class="pointer-events-none absolute left-1/2 top-24 -z-10 h-[420px] w-[820px] max-w-full -translate-x-1/2 rounded-full opacity-25 blur-[110px]"
+          style="background: radial-gradient(closest-side, var(--glow), transparent), radial-gradient(closest-side, var(--attn), transparent) 60% 40% / 70% 70% no-repeat;"
+        ></div>
+
+        <div class="mx-auto max-w-4xl text-center">
+          <a href="#faq" class="inline-flex items-center gap-2 rounded-full border border-line bg-surface/70 px-3 py-1.5 font-mono text-[12px] text-fg-2 backdrop-blur transition hover:border-line-strong">
+            <span class="size-1.5 rounded-full bg-ok"></span>
+            macOS &amp; Linux · Open source · No API key needed
+          </a>
+          <h1 class="mt-7 text-balance text-5xl font-semibold leading-[1.02] tracking-[-0.035em] sm:text-7xl">
+            AI bots with their own computers.{" "}
+            <span class="glow-text">Not yours.</span>
+          </h1>
+          <p class="mx-auto mt-6 max-w-2xl text-pretty text-lg leading-relaxed text-fg-2">
+            Eva gives every bot a private Linux computer — a virtual machine on your Mac, a locked-down container on
+            Linux. They browse, code and install whatever they need — and never see your files, your network, or each other.
+          </p>
+          <div class="mt-9 flex flex-wrap items-center justify-center gap-3">
+            <a href="#install" class="btn-primary">
+              <svg class="size-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.4 12.6c0-2.6 2.1-3.8 2.2-3.9-1.2-1.8-3.1-2-3.7-2-1.6-.2-3.1.9-3.9.9-.8 0-2-.9-3.4-.9-1.7 0-3.3 1-4.2 2.6-1.8 3.1-.5 7.7 1.3 10.2.8 1.2 1.8 2.6 3.1 2.5 1.3-.1 1.7-.8 3.3-.8 1.5 0 1.9.8 3.3.8 1.4 0 2.2-1.2 3.1-2.5 1-1.4 1.4-2.8 1.4-2.9-.1 0-2.5-1-2.5-4zM13.9 5c.7-.9 1.2-2 1-3.2-1 0-2.3.7-3 1.6-.7.8-1.2 2-1.1 3.1 1.2.1 2.3-.6 3.1-1.5z"/></svg>
+              Get Eva for Mac
+            </a>
+            <a href="#install-linux" class="btn-primary">
+              <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM7 10l3 2-3 2M12 15h5"/></svg>
+              Get Eva for Linux
+            </a>
+            <a href="#isolation" class="btn-secondary">How isolation works →</a>
+          </div>
+        </div>
+
+        <div class="reveal mx-auto mt-16 max-w-6xl sm:mt-20">
+          <AppMock />
+          <div class="mt-5 flex flex-wrap items-center justify-center gap-2" role="group" aria-label="Preview a theme">
+            <span class="mr-1 font-mono text-[11px] text-fg-3">Try a theme</span>
+            {themes.map((t) => (
+              <button
+                type="button"
+                data-theme-choice={t.id}
+                class="theme-chip flex items-center gap-2 rounded-full border border-line px-3 py-1.5 text-[12px] text-fg-2 transition hover:border-line-strong hover:text-fg aria-pressed:border-fg aria-pressed:text-fg"
+                aria-pressed="false"
+              >
+                <span class="size-3 rounded-full ring-1 ring-line-strong" style={`background: linear-gradient(135deg, ${t.bg} 50%, ${t.accent} 50%)`}></span>
+                {t.name}
+              </button>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <!-- Features -->
+      <section id="features" class="px-4 py-28 sm:px-6 sm:py-36">
+        <div class="mx-auto max-w-6xl">
+          <div class="reveal max-w-2xl">
+            <p class="eyebrow">Features</p>
+            <h2 class="mt-3 text-balance text-4xl font-semibold tracking-[-0.03em] sm:text-5xl">
+              Real computers for your bots. Real boundaries for yours.
+            </h2>
+          </div>
+          <div class="mt-14 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {features.map((f) => (
+              <article class:list={["card reveal group p-6 transition hover:border-line-strong", f.wide && "lg:col-span-2"]}>
+                <span class="grid size-10 place-items-center rounded-xl border border-line bg-surface-2 text-fg transition group-hover:text-glow">
+                  <svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={f.icon} /></svg>
+                </span>
+                <h3 class="mt-5 text-lg font-semibold tracking-tight">{f.title}</h3>
+                <p class="mt-2 text-[15px] leading-relaxed text-fg-2">{f.body}</p>
+              </article>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <!-- Isolation -->
+      <section id="isolation" class="relative border-y border-line bg-sidebar px-4 py-28 sm:px-6 sm:py-36">
+        <div class="mx-auto grid max-w-6xl items-center gap-14 lg:grid-cols-2">
+          <div class="reveal">
+            <p class="eyebrow">Isolation</p>
+            <h2 class="mt-3 text-balance text-4xl font-semibold tracking-[-0.03em] sm:text-5xl">
+              Internet, and nothing else.
+            </h2>
+            <p class="mt-5 text-lg leading-relaxed text-fg-2">
+              Each bot gets its own network through your computer's connection, behind a firewall it cannot change —
+              not even as root.
+            </p>
+            <ul class="mt-8 space-y-5 text-[15px] leading-relaxed">
+              <li class="flex gap-4">
+                <span class="mt-1 grid size-6 flex-none place-items-center rounded-full bg-ok/15 text-[12px] text-ok">✓</span>
+                <span><strong class="font-semibold">Applied first, every boot.</strong> <span class="text-fg-2">Eva sets the firewall up from a pristine copy of the base computer that the bot can't touch — a read-only disk on the Mac, a separate helper container on Linux. A bot that sabotaged its own tools gets it back on restart.</span></span>
+              </li>
+              <li class="flex gap-4">
+                <span class="mt-1 grid size-6 flex-none place-items-center rounded-full bg-ok/15 text-[12px] text-ok">✓</span>
+                <span><strong class="font-semibold">Fails closed.</strong> <span class="text-fg-2">If the firewall can't be applied, the bot doesn't start. Turn internet off and it has no network card at all.</span></span>
+              </li>
+              <li class="flex gap-4">
+                <span class="mt-1 grid size-6 flex-none place-items-center rounded-full bg-ok/15 text-[12px] text-ok">✓</span>
+                <span><strong class="font-semibold">Root without network powers.</strong> <span class="text-fg-2">Bots start without the Linux capabilities for firewall changes, raw packets, mounts, kernel modules or tracing.</span></span>
+              </li>
+              <li class="flex gap-4">
+                <span class="mt-1 grid size-6 flex-none place-items-center rounded-full bg-ok/15 text-[12px] text-ok">✓</span>
+                <span><strong class="font-semibold">Tested, not promised.</strong> <span class="text-fg-2">The <code class="font-mono text-[13px] text-fg">evactl probe</code> and <code class="font-mono text-[13px] text-fg">evactl admin</code> tools check every boundary against real bot computers, on both platforms.</span></span>
+              </li>
+            </ul>
+          </div>
+
+          <!-- Diagram -->
+          <div class="reveal card relative overflow-hidden p-6 sm:p-8" role="img" aria-label="A bot's computer can reach the internet; its firewall blocks your computer, your home network, other bots and IPv6">
+            <div class="rounded-2xl border border-dashed border-line-strong p-5">
+              <div class="flex items-center gap-3">
+                <Face size={36} mood="thinking" />
+                <div>
+                  <div class="font-semibold">Bot computer “Nova”</div>
+                  <div class="font-mono text-[11.5px] text-fg-3">own kernel · own disk · own network</div>
+                </div>
+              </div>
+              <div class="mt-4 grid grid-cols-2 gap-2 font-mono text-[11.5px] text-fg-2">
+                <span class="rounded-lg bg-recessed px-2.5 py-2">Hermes Agent</span>
+                <span class="rounded-lg bg-recessed px-2.5 py-2">~/.claude login</span>
+                <span class="rounded-lg bg-recessed px-2.5 py-2">root, no net powers</span>
+                <span class="rounded-lg bg-recessed px-2.5 py-2">~/inbox · ~/outbox</span>
+              </div>
+            </div>
+            <div class="mx-auto flex w-fit flex-col items-center py-3">
+              <span class="h-6 w-px bg-line-strong"></span>
+              <span class="rounded-full border border-line-strong bg-surface-2 px-3 py-1 font-mono text-[11px] text-fg">firewall</span>
+              <span class="h-6 w-px bg-line-strong"></span>
+            </div>
+            <div class="space-y-2">
+              <div class="flex items-center justify-between rounded-xl border border-ok/30 bg-ok/10 px-4 py-3">
+                <span class="font-medium">The internet</span>
+                <span class="font-mono text-[12px] text-ok">allowed</span>
+              </div>
+              {blocked.map(([name, detail]) => (
+                <div class="flex items-center justify-between gap-4 rounded-xl border border-bad/25 bg-bad/[0.07] px-4 py-3">
+                  <span class="whitespace-nowrap font-medium">{name}</span>
+                  <span class="hidden truncate font-mono sm:inline text-[11.5px] text-fg-3">{detail}</span>
+                  <span class="font-mono text-[12px] text-bad">blocked</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- How it works -->
+      <section class="px-4 py-28 sm:px-6 sm:py-36">
+        <div class="mx-auto max-w-6xl">
+          <div class="reveal max-w-2xl">
+            <p class="eyebrow">How it works</p>
+            <h2 class="mt-3 text-balance text-4xl font-semibold tracking-[-0.03em] sm:text-5xl">From idea to working bot in a minute.</h2>
+          </div>
+          <ol class="mt-14 grid gap-4 md:grid-cols-3">
+            {steps.map((s) => (
+              <li class="card reveal p-7">
+                <span class="font-mono text-sm text-glow">{s.n}</span>
+                <h3 class="mt-6 text-xl font-semibold tracking-tight">{s.title}</h3>
+                <p class="mt-2 text-[15px] leading-relaxed text-fg-2">{s.body}</p>
+              </li>
+            ))}
+          </ol>
+
+          <!-- Approval card -->
+          <div class="reveal mt-4 grid items-center gap-8 rounded-[1.25rem] border border-line bg-surface p-6 sm:p-8 lg:grid-cols-[1fr_1.1fr]">
+            <div>
+              <h3 class="text-2xl font-semibold tracking-tight">You decide how much it does on its own.</h3>
+              <p class="mt-3 text-[15px] leading-relaxed text-fg-2">
+                <strong class="text-fg">Ask first</strong> approves every risky step with you.
+                <strong class="text-fg">Balanced</strong> lets the agent judge.
+                <strong class="text-fg">Autonomous</strong> just gets on with it — inside its own computer.
+              </p>
+            </div>
+            <div class="rounded-2xl border border-attn/50 bg-bg p-5" aria-label="Example approval card">
+              <div class="flex items-center gap-2 text-[14px] font-semibold">
+                <span class="text-attn">✋</span> Scout wants to run terminal
+                <span class="ml-auto rounded-md bg-accent px-1.5 py-0.5 font-mono text-[10px] text-on-accent">Needs you</span>
+              </div>
+              <div class="mt-3 rounded-lg bg-recessed p-3 font-mono text-[12.5px]">rm -rf ~/drafts/old-*</div>
+              <div class="mt-4 flex flex-wrap items-center gap-2 text-[13px]">
+                <span class="rounded-lg bg-accent px-3 py-1.5 font-semibold text-on-accent">✓ Approve</span>
+                <span class="rounded-lg border border-line-strong px-3 py-1.5">Always allow</span>
+                <span class="rounded-lg border border-bad/40 px-3 py-1.5 text-bad">Deny</span>
+                <span class="ml-auto text-[11px] text-fg-3">Runs only inside Scout's computer</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Linux -->
+      <section id="linux" class="px-4 py-28 sm:px-6 sm:py-36">
+        <div class="mx-auto max-w-6xl">
+          <div class="reveal flex flex-wrap items-end justify-between gap-6">
+            <div class="max-w-2xl">
+              <p class="eyebrow">New · Eva for Linux</p>
+              <h2 class="mt-3 text-balance text-4xl font-semibold tracking-[-0.03em] sm:text-5xl">Same bots. Same walls. Now on Linux.</h2>
+            </div>
+            <p class="max-w-md text-fg-2">
+              On Linux every bot is a Podman or Docker container instead of a virtual machine. The key broker, the agent,
+              the firewall rules and the isolation checks are the very same code as on the Mac.
+            </p>
+          </div>
+          <figure class="reveal mt-12 overflow-hidden rounded-2xl border border-line shadow-2xl">
+            <img src={local("screens/linux-chat.png")} alt="Eva on Linux: Nova, a software-engineer bot, built and tested a small Python project in its own container; the inspector shows its CPU, memory, files and activity." width="1800" height="1182" loading="lazy" class="block w-full" />
+          </figure>
+          <div class="mt-4 grid gap-4 lg:grid-cols-2">
+            <figure class="reveal overflow-hidden rounded-2xl border border-line">
+              <img src={local("screens/linux-approval.png")} alt="An approval card in the Crystal theme: Nova asks before deleting build output." width="1800" height="1182" loading="lazy" class="block w-full" />
+            </figure>
+            <div class="reveal card flex flex-col p-6 sm:p-8">
+              <ul class="space-y-4 text-[15px] leading-relaxed">
+                <li class="flex gap-3"><span class="text-ok">✓</span><span><strong class="font-semibold">Root without the dangerous powers.</strong> <span class="text-fg-2">Every capability that reaches beyond the container is dropped, with no new privileges and IPv6 off.</span></span></li>
+                <li class="flex gap-3"><span class="text-ok">✓</span><span><strong class="font-semibold">A firewall the bot can't reach.</strong> <span class="text-fg-2">Applied before the bot runs, from a separate container made from the pristine base image.</span></span></li>
+                <li class="flex gap-3"><span class="text-ok">✓</span><span><strong class="font-semibold">Stops with Eva.</strong> <span class="text-fg-2">A tiny first process holds a line to Eva. Quit or kill Eva and every bot stops within seconds.</span></span></li>
+                <li class="flex gap-3"><span class="text-ok">✓</span><span><strong class="font-semibold">Its own window.</strong> <span class="text-fg-2">GTK and WebKit with a tray icon, five themes and a root terminal into any bot.</span></span></li>
+              </ul>
+              <p class="mt-auto pt-6 text-[13px] text-fg-3">Containers share your kernel, so they are a thinner wall than a VM. Rootless Podman keeps even an escaped bot inside your own user.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Themes -->
+      <section id="themes" class="border-y border-line bg-sidebar px-4 py-28 sm:px-6 sm:py-36">
+        <div class="mx-auto max-w-6xl">
+          <div class="reveal flex flex-wrap items-end justify-between gap-6">
+            <div class="max-w-2xl">
+              <p class="eyebrow">Themes</p>
+              <h2 class="mt-3 text-balance text-4xl font-semibold tracking-[-0.03em] sm:text-5xl">Five themes. Pick one — this page follows.</h2>
+            </div>
+            <p class="max-w-sm text-fg-2">The same palettes as the app, from Settings → Appearance.</p>
+          </div>
+          <div class="mt-12 grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+            {themes.map((t) => (
+              <button
+                type="button"
+                data-theme-choice={t.id}
+                aria-pressed="false"
+                class="reveal group rounded-2xl border border-line p-2 text-left transition hover:border-line-strong aria-pressed:border-fg aria-pressed:ring-1 aria-pressed:ring-fg"
+              >
+                <span class="block overflow-hidden rounded-xl" style={`background:${t.bg}`}>
+                  <span class="flex h-28">
+                    <span class="w-1/4" style={`background:${t.side}; border-right:1px solid ${t.fg}14`}></span>
+                    <span class="flex flex-1 flex-col gap-2 p-3">
+                      <span class="block h-9 rounded-md p-2" style={`background:${t.surface}; border:1px solid ${t.fg}14`}>
+                        <span class="block h-1 w-3/4 rounded-full" style={`background:${t.fg}`}></span>
+                        <span class="mt-1.5 block h-1 w-1/2 rounded-full opacity-40" style={`background:${t.fg}`}></span>
+                      </span>
+                      <span class="mt-auto flex items-center justify-between">
+                        <span class="size-2.5 rounded-full" style={`background:${t.glow}`}></span>
+                        <span class="h-3 w-9 rounded-full" style={`background:${t.accent}`}></span>
+                      </span>
+                    </span>
+                  </span>
+                </span>
+                <span class="flex items-center justify-between px-1.5 pb-1 pt-3">
+                  <span class="text-[14px] font-medium">{t.name}</span>
+                  <span class="text-[11px] text-fg-3 group-aria-pressed:text-fg">{["crystal", "sand"].includes(t.id) ? "Light" : "Dark"}</span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <!-- Install -->
+      <section id="install" class="border-t border-line px-4 py-28 sm:px-6 sm:py-36">
+        <div class="mx-auto max-w-6xl">
+          <div class="reveal max-w-2xl">
+            <p class="eyebrow">Get Eva</p>
+            <h2 class="mt-3 text-balance text-4xl font-semibold tracking-[-0.03em] sm:text-5xl">Download it, or build it yourself.</h2>
+            <p class="mt-5 text-lg leading-relaxed text-fg-2">
+              Every release on <a class="underline decoration-line-strong underline-offset-4 hover:text-fg" href={releases}>GitHub</a> has a Mac app and
+              Linux packages. The first launch builds the bot computer image once, in a few minutes.
+            </p>
+          </div>
+          <div class="mt-12 grid gap-4 lg:grid-cols-2">
+            <div class="reveal card flex flex-col p-6 sm:p-8">
+              <div class="flex items-center gap-2 text-lg font-semibold"><svg class="size-5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.4 12.6c0-2.6 2.1-3.8 2.2-3.9-1.2-1.8-3.1-2-3.7-2-1.6-.2-3.1.9-3.9.9-.8 0-2-.9-3.4-.9-1.7 0-3.3 1-4.2 2.6-1.8 3.1-.5 7.7 1.3 10.2.8 1.2 1.8 2.6 3.1 2.5 1.3-.1 1.7-.8 3.3-.8 1.5 0 1.9.8 3.3.8 1.4 0 2.2-1.2 3.1-2.5 1-1.4 1.4-2.8 1.4-2.9-.1 0-2.5-1-2.5-4zM13.9 5c.7-.9 1.2-2 1-3.2-1 0-2.3.7-3 1.6-.7.8-1.2 2-1.1 3.1 1.2.1 2.3-.6 3.1-1.5z"/></svg> macOS</div>
+              <ul class="mt-4 space-y-2 text-[15px] text-fg-2">
+                <li class="flex gap-3"><span class="text-ok">●</span> Apple silicon Mac with macOS 26 or newer</li>
+                <li class="flex gap-3"><span class="text-ok">●</span> About 3 GB of disk for the sandbox runtime</li>
+              </ul>
+              <div class="mt-6 overflow-hidden rounded-2xl border border-white/10 bg-term">
+                <pre class="overflow-x-auto p-5 font-mono text-[13px] leading-7 text-term-fg"><span class="text-term-dim"># Open the .dmg, drag Eva to Applications.</span>
+<span class="text-term-dim"># Not notarized yet: allow it once.</span>
+xattr -dr com.apple.quarantine /Applications/Eva.app
+
+<span class="text-term-dim"># Or build from source (Command Line Tools + zstd)</span>
+scripts/build-app.sh --install</pre>
+              </div>
+              <a href={releases} class="btn-primary mt-6 self-start"><svg class="size-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.4 12.6c0-2.6 2.1-3.8 2.2-3.9-1.2-1.8-3.1-2-3.7-2-1.6-.2-3.1.9-3.9.9-.8 0-2-.9-3.4-.9-1.7 0-3.3 1-4.2 2.6-1.8 3.1-.5 7.7 1.3 10.2.8 1.2 1.8 2.6 3.1 2.5 1.3-.1 1.7-.8 3.3-.8 1.5 0 1.9.8 3.3.8 1.4 0 2.2-1.2 3.1-2.5 1-1.4 1.4-2.8 1.4-2.9-.1 0-2.5-1-2.5-4zM13.9 5c.7-.9 1.2-2 1-3.2-1 0-2.3.7-3 1.6-.7.8-1.2 2-1.1 3.1 1.2.1 2.3-.6 3.1-1.5z"/></svg> Download for Mac</a>
+            </div>
+            <div id="install-linux" class="reveal card flex flex-col p-6 sm:p-8">
+              <div class="flex items-center gap-2 text-lg font-semibold"><svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM7 10l3 2-3 2M12 15h5"/></svg> Linux</div>
+              <ul class="mt-4 space-y-2 text-[15px] text-fg-2">
+                <li class="flex gap-3"><span class="text-ok">●</span> Ubuntu 22.04+, Debian 12+ or similar · x86-64 or ARM64</li>
+                <li class="flex gap-3"><span class="text-ok">●</span> Podman (recommended) or Docker</li>
+              </ul>
+              <div class="mt-6 overflow-hidden rounded-2xl border border-white/10 bg-term">
+                <div class="flex items-center gap-2 border-b border-white/10 px-4 py-3">
+                  <span class="font-mono text-[12px] text-term-dim">Terminal</span>
+                  <button type="button" id="copy" class="ml-auto rounded-md border border-white/15 px-2.5 py-1 font-mono text-[11px] text-term-fg transition hover:bg-white/10">Copy</button>
+                </div>
+                <pre id="install-cmds" class="overflow-x-auto p-5 font-mono text-[13px] leading-7 text-term-fg"><span class="text-term-dim"># The container engine, once</span>
+sudo apt install podman
+
+<span class="text-term-dim"># eva_&lt;version&gt;_amd64.deb (or _arm64) from the release</span>
+sudo apt install ./eva_*_amd64.deb
+eva</pre>
+              </div>
+              <a href={releases} class="btn-primary mt-6 self-start"><svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4zM7 10l3 2-3 2M12 15h5"/></svg> Download for Linux</a>
+            </div>
+          </div>
+          <p class="reveal mt-6 text-center text-[14px] text-fg-3">
+            .deb today · .rpm, Flatpak, Snap and AppImage are on the way.
+          </p>
+        </div>
+      </section>
+
+      <!-- FAQ -->
+      <section id="faq" class="border-t border-line px-4 py-28 sm:px-6 sm:py-36">
+        <div class="mx-auto max-w-3xl">
+          <div class="reveal text-center">
+            <p class="eyebrow">FAQ</p>
+            <h2 class="mt-3 text-4xl font-semibold tracking-[-0.03em] sm:text-5xl">Questions, answered.</h2>
+          </div>
+          <div class="mt-12 divide-y divide-line rounded-2xl border border-line bg-surface">
+            {faqs.map((f) => (
+              <details class="group px-6 py-5 [&_summary::-webkit-details-marker]:hidden" name="faq">
+                <summary class="flex cursor-pointer list-none items-center justify-between gap-6 text-[16px] font-medium">
+                  {f.q}
+                  <span class="grid size-7 flex-none place-items-center rounded-full border border-line text-fg-2 transition group-open:rotate-45">+</span>
+                </summary>
+                <p class="mt-3 pr-10 text-[15px] leading-relaxed text-fg-2">{f.a}</p>
+              </details>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <!-- Closing -->
+      <section class="px-4 pb-28 sm:px-6">
+        <div class="reveal relative mx-auto max-w-6xl overflow-hidden rounded-[1.75rem] border border-line bg-surface px-6 py-16 text-center sm:py-20">
+          <div class="pointer-events-none absolute inset-x-0 -top-40 mx-auto h-80 w-[640px] max-w-full rounded-full opacity-25 blur-[100px]" style="background: var(--glow)"></div>
+          <div class="relative">
+            <div class="flex justify-center"><Face size={72} /></div>
+            <h2 class="mx-auto mt-7 max-w-2xl text-balance text-4xl font-semibold tracking-[-0.03em] sm:text-5xl">Meet your first bot.</h2>
+            <p class="mx-auto mt-4 max-w-xl text-lg text-fg-2">Its own computer. Your rules. Nothing it can reach that you didn't mean to give it.</p>
+            <div class="mt-8 flex flex-wrap justify-center gap-3">
+              <a href="#install" class="btn-primary">Get Eva</a>
+              <a href={sponsor} class="btn-secondary"><svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></svg> Sponsor</a>
+              <a href={repo} class="btn-secondary"><svg class="size-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 0 0-3.2 19.5c.5.1.7-.2.7-.5v-1.7c-2.8.6-3.4-1.3-3.4-1.3-.5-1.2-1.1-1.5-1.1-1.5-.9-.6.1-.6.1-.6 1 .1 1.6 1 1.6 1 .9 1.6 2.4 1.1 3 .9.1-.7.4-1.1.6-1.4-2.2-.3-4.6-1.1-4.6-5 0-1.1.4-2 1-2.7-.1-.3-.4-1.3.1-2.7 0 0 .8-.3 2.8 1a9.6 9.6 0 0 1 5 0c1.9-1.3 2.8-1 2.8-1 .5 1.4.2 2.4.1 2.7.6.7 1 1.6 1 2.7 0 3.9-2.4 4.7-4.6 5 .4.3.7.9.7 1.9V21c0 .3.2.6.7.5A10 10 0 0 0 12 2z"/></svg> Star on GitHub</a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="border-t border-line px-4 py-10 sm:px-6">
+      <div class="mx-auto flex max-w-6xl flex-wrap items-center gap-4 text-sm text-fg-3">
+        <img src={local("logo.png")} alt="" width="22" height="22" class="size-[22px]" />
+        <span>Eva — private AI bots for macOS and Linux. Open source by <a class="underline decoration-line-strong underline-offset-4 hover:text-fg" href="https://github.com/Hexopan-Lab">Hexopan Lab</a>.</span>
+        <a class="underline decoration-line-strong underline-offset-4 hover:text-fg" href={sponsor}>Sponsor Eva</a>
+        <span class="sm:ml-auto">Bots run <a class="underline decoration-line-strong underline-offset-4 hover:text-fg" href="https://github.com/NousResearch/hermes-agent">Hermes Agent</a> by Nous Research.</span>
+      </div>
+    </footer>
+
+    <script>
+      const root = document.documentElement;
+      const choices = document.querySelectorAll<HTMLButtonElement>("[data-theme-choice]");
+
+      const mark = (theme: string) => {
+        choices.forEach((el) => el.setAttribute("aria-pressed", String(el.dataset.themeChoice === theme)));
+        const bg = getComputedStyle(root).getPropertyValue("--bg").trim();
+        document.querySelector('meta[name="theme-color"]')?.setAttribute("content", bg);
+      };
+
+      const apply = (theme: string) => {
+        const change = () => {
+          root.dataset.theme = theme;
+          mark(theme);
+        };
+        // Cross-fade the whole page with the View Transitions API where supported.
+        if (document.startViewTransition && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          document.startViewTransition(change);
+        } else {
+          change();
+        }
+        try {
+          localStorage.setItem("eva-theme", theme);
+        } catch {}
+      };
+
+      choices.forEach((el) => el.addEventListener("click", () => apply(el.dataset.themeChoice!)));
+      mark(root.dataset.theme ?? "obsidian");
+
+      const copy = document.getElementById("copy");
+      copy?.addEventListener("click", async () => {
+        const text = (document.getElementById("install-cmds")?.textContent ?? "")
+          .split("\n")
+          .filter((line) => line.trim() && !line.trim().startsWith("#"))
+          .join("\n");
+        try {
+          await navigator.clipboard.writeText(text);
+          copy.textContent = "Copied";
+        } catch {
+          copy.textContent = "Select & copy";
+        }
+        setTimeout(() => (copy.textContent = "Copy"), 1600);
+      });
+    </script>
+  </body>
+</html>

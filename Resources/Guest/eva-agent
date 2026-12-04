@@ -1,0 +1,2046 @@
+#!/usr/bin/env python3
+# eva-agent: Eva herself, running inside her own computer.
+#
+# Her memory (chats, to-dos, calendar, notes) is a SQLite database on its own disk, readable
+# only by root. Her harness asks the model, runs the tools it calls and repeats until there's
+# an answer. The model is on the Mac, reached through a socket the app relays in; the app
+# talks to her through a socket relayed out. Commands she runs for the user drop to the user
+# `eva`, so they can't touch her memory.
+#
+# Python standard library only, so it runs on the base computer as it is.
+
+import datetime as dt
+import html
+import http.client
+import http.server
+import json
+import os
+import pwd
+import re
+import socket
+import socketserver
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+import uuid
+import zoneinfo
+from html.parser import HTMLParser
+
+DATA = os.environ.get("EVA_DATA", "/var/lib/eva")
+MODEL_SOCKET = os.environ.get("EVA_MODEL_SOCKET", "/run/eva/model.sock")
+AGENT_SOCKET = os.environ.get("EVA_AGENT_SOCKET", "/run/eva/agent.sock")
+USER = os.environ.get("EVA_USER", "eva")
+FILES = os.environ.get("EVA_FILES", "/home/eva/files")
+VERSION = 2
+MAX_ROUNDS = 8
+RESULT_LIMIT = 6000
+# How long nobody has to have said anything before Eva goes over the day (seconds).
+DREAM_IDLE = int(os.environ.get("EVA_DREAM_IDLE", "600"))
+BOOTED = time.time()
+
+
+def log(*parts):
+    print(time.strftime("%H:%M:%S"), *parts, flush=True)
+
+
+# ---------------------------------------------------------------------------------------------
+# Time
+
+def utcnow():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def iso(value):
+    if value is None:
+        return None
+    return value.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{value.microsecond // 1000:03d}Z"
+
+
+def parse_iso(text):
+    if not text:
+        return None
+    return dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def user_zone(settings=None):
+    settings = settings or store.settings()
+    try:
+        return zoneinfo.ZoneInfo(settings.get("timeZone") or "UTC")
+    except Exception:
+        return dt.timezone(dt.timedelta(seconds=int(settings.get("utcOffset") or 0)))
+
+
+def new_id():
+    return uuid.uuid4().hex[:8]
+
+
+# ---------------------------------------------------------------------------------------------
+# Memory
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS conversation (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, conversationId TEXT NOT NULL REFERENCES conversation(id) ON DELETE CASCADE,
+    role TEXT NOT NULL, text TEXT NOT NULL, reasoning TEXT NOT NULL DEFAULT '', attachments TEXT NOT NULL DEFAULT '[]',
+    activity TEXT NOT NULL DEFAULT '[]', model TEXT, createdAt TEXT NOT NULL, inputTokens INTEGER, outputTokens INTEGER, durationMs INTEGER);
+CREATE INDEX IF NOT EXISTS message_conversation ON message(conversationId, createdAt);
+CREATE TABLE IF NOT EXISTS todo (id TEXT PRIMARY KEY, title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', due TEXT,
+    hasTime INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, doneAt TEXT, createdAt TEXT NOT NULL,
+    evaState TEXT NOT NULL DEFAULT 'waiting', result TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS event (id TEXT PRIMARY KEY, title TEXT NOT NULL, start TEXT NOT NULL, "end" TEXT NOT NULL,
+    allDay INTEGER NOT NULL DEFAULT 0, location TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+    evaState TEXT NOT NULL DEFAULT 'waiting', result TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS event_start ON event(start);
+CREATE TABLE IF NOT EXISTS note (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+    createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS notification (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL, createdAt TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS memory (id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'fact', text TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'chat', pinned INTEGER NOT NULL DEFAULT 0, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS journal (id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'dream', title TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL, ideas TEXT NOT NULL DEFAULT '[]', learned INTEGER NOT NULL DEFAULT 0, createdAt TEXT NOT NULL);
+"""
+
+BOOLEANS = {"pinned", "hasTime", "done", "allDay"}
+JSON_FIELDS = {"attachments", "activity", "ideas"}
+
+
+class Store:
+    """One connection, one lock: Eva's memory is small and her work is one thing at a time."""
+
+    def __init__(self, path):
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.executescript(SCHEMA)
+        self.changed = threading.Condition()
+        self.notified = threading.Condition()
+
+    def rows(self, sql, args=()):
+        with self.lock:
+            return [self.row(r) for r in self.db.execute(sql, args).fetchall()]
+
+    def one(self, sql, args=()):
+        found = self.rows(sql, args)
+        return found[0] if found else None
+
+    def run(self, sql, args=()):
+        with self.lock:
+            cursor = self.db.execute(sql, args)
+            return cursor.lastrowid
+
+    @staticmethod
+    def row(row):
+        item = dict(row)
+        for key in BOOLEANS & item.keys():
+            item[key] = bool(item[key])
+        for key in JSON_FIELDS & item.keys():
+            item[key] = json.loads(item[key] or "[]")
+        return item
+
+    def save(self, table, item):
+        values = dict(item)
+        for key in BOOLEANS & values.keys():
+            values[key] = 1 if values[key] else 0
+        for key in JSON_FIELDS & values.keys():
+            values[key] = json.dumps(values[key])
+        columns = ", ".join(f'"{key}"' for key in values)
+        marks = ", ".join("?" for _ in values)
+        updates = ", ".join(f'"{key}" = excluded."{key}"' for key in values if key != "id")
+        if "id" in values and updates:
+            sql = f'INSERT INTO {table} ({columns}) VALUES ({marks}) ON CONFLICT(id) DO UPDATE SET {updates}'
+        else:
+            sql = f'INSERT OR REPLACE INTO {table} ({columns}) VALUES ({marks})'
+        self.run(sql, list(values.values()))
+        if table in ("todo", "event", "note"):
+            self.touched()
+        return item
+
+    def touched(self):
+        """Something the scheduler or the app cares about changed."""
+        with self.changed:
+            self.changed.notify_all()
+
+    # Settings: what the app tells Eva about the user.
+    def settings(self):
+        return {row["key"]: json.loads(row["value"]) for row in self.rows("SELECT key, value FROM setting")}
+
+    def update_settings(self, values):
+        for key, value in values.items():
+            self.run("INSERT OR REPLACE INTO setting (key, value) VALUES (?, ?)", (key, json.dumps(value)))
+        self.touched()
+
+    # To-dos: open ones first (due soonest), then those done in the last week.
+    def todos(self):
+        week_ago = iso(utcnow() - dt.timedelta(days=7))
+        return (self.rows("SELECT * FROM todo WHERE done = 0 ORDER BY due IS NULL, due, createdAt DESC")
+                + self.rows("SELECT * FROM todo WHERE done = 1 AND doneAt >= ? ORDER BY doneAt DESC", (week_ago,)))
+
+    def events(self, start, end):
+        return self.rows('SELECT * FROM event WHERE start < ? AND "end" > ? ORDER BY start', (iso(end), iso(start)))
+
+    def notes(self, query=""):
+        query = query.strip()
+        if not query:
+            return self.rows("SELECT * FROM note ORDER BY updatedAt DESC")
+        pattern = f"%{query}%"
+        return self.rows("SELECT * FROM note WHERE title LIKE ? OR body LIKE ? ORDER BY updatedAt DESC", (pattern, pattern))
+
+    def notify(self, title, body):
+        self.run("INSERT INTO notification (title, body, createdAt) VALUES (?, ?, ?)", (title, body[:400], iso(utcnow())))
+        with self.notified:
+            self.notified.notify_all()
+
+
+# ---------------------------------------------------------------------------------------------
+# The model, on the Mac
+
+class UnixConnection(http.client.HTTPConnection):
+    def __init__(self, path, timeout=600):
+        super().__init__("localhost", timeout=timeout)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+def model_get(path):
+    connection = UnixConnection(MODEL_SOCKET, timeout=30)
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        body = response.read()
+        if response.status != 200:
+            raise ModelError(failure(response.status, body))
+        return json.loads(body)
+    finally:
+        connection.close()
+
+
+def brain(value=None):
+    """What answers, as the Mac describes it: dialect, address, model and limits."""
+    return model_get("/brain" + (f"?value={urllib.request.quote(value)}" if value else ""))
+
+
+class ModelError(Exception):
+    pass
+
+
+def failure(status, body):
+    detail = None
+    try:
+        parsed = json.loads(body)
+        error = parsed.get("error")
+        detail = error.get("message") if isinstance(error, dict) else error or parsed.get("message")
+    except Exception:
+        detail = body[:300].decode("utf-8", "replace").strip() if isinstance(body, bytes) else None
+    suffix = f" ({detail})" if detail else ""
+    if status in (401, 403):
+        return "The API key was rejected. Check it in Models & keys." + suffix
+    if status == 404:
+        return "This model isn't available." + suffix
+    if status == 429:
+        return "Too many requests, or the account is out of credit. Try again in a moment." + suffix
+    return detail or f"The model server answered with an error (HTTP {status})."
+
+
+def request_body(brain_info, system, turns, tools):
+    model = brain_info["model"]
+    if brain_info["dialect"] == "anthropic":
+        messages, results = [], []
+
+        def flush():
+            if results:
+                messages.append({"role": "user", "content": list(results)})
+                results.clear()
+
+        for turn in turns:
+            if turn["role"] == "tool":
+                results.append({"type": "tool_result", "tool_use_id": turn["toolCallId"], "content": turn["text"]})
+                continue
+            flush()
+            if turn["role"] == "assistant" and turn.get("toolCalls"):
+                blocks = [{"type": "text", "text": turn["text"]}] if turn["text"] else []
+                for call in turn["toolCalls"]:
+                    try:
+                        arguments = json.loads(call["arguments"] or "{}")
+                    except ValueError:
+                        arguments = {}
+                    blocks.append({"type": "tool_use", "id": call["id"], "name": call["name"], "input": arguments})
+                messages.append({"role": "assistant", "content": blocks})
+            else:
+                messages.append({"role": turn["role"], "content": turn["text"]})
+        flush()
+        body = {"model": model, "stream": True, "messages": messages, "max_tokens": brain_info.get("maxTokens", 8192)}
+        if system:
+            body["system"] = system
+        if tools:
+            body["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in tools]
+        return brain_info["base"] + "/v1/messages", body
+
+    messages = [{"role": "system", "content": system}] if system else []
+    for turn in turns:
+        if turn["role"] == "tool":
+            messages.append({"role": "tool", "tool_call_id": turn["toolCallId"], "content": turn["text"]})
+        elif turn["role"] == "assistant" and turn.get("toolCalls"):
+            messages.append({"role": "assistant", "content": turn["text"] or None, "tool_calls": [
+                {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in turn["toolCalls"]]})
+        else:
+            messages.append({"role": turn["role"], "content": turn["text"]})
+    body = {"model": model, "stream": True, "messages": messages}
+    if tools:
+        body["tools"] = [{"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}} for t in tools]
+    if brain_info.get("limitOutput"):
+        body["max_tokens"] = brain_info.get("maxTokens", 4096)
+    if brain_info.get("temperature") is not None:
+        body["temperature"] = brain_info["temperature"]
+    if brain_info.get("includeUsage"):
+        body["stream_options"] = {"include_usage": True}
+    return brain_info["base"] + "/chat/completions", body
+
+
+class StreamParser:
+    """Server-sent events into answer pieces. Each `data:` line of both dialects is complete JSON."""
+
+    def __init__(self, dialect):
+        self.dialect = dialect
+        self.finished = False
+        self.input_tokens = 0
+        self.pending = {}
+
+    def feed(self, line):
+        if not line.startswith("data:"):
+            return []
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            self.finished = True
+            return self.finish()
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            return []
+        return self.anthropic(data) if self.dialect == "anthropic" else self.openai(data)
+
+    def openai(self, chunk):
+        error = chunk.get("error")
+        if error:
+            raise ModelError(error.get("message") if isinstance(error, dict) else str(error))
+        events = []
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            thought = delta.get("reasoning_content") or delta.get("reasoning")
+            if thought:
+                events.append(("reasoning", thought))
+            if delta.get("content"):
+                events.append(("text", delta["content"]))
+            for piece in delta.get("tool_calls") or []:
+                index = piece.get("index", len(self.pending))
+                call = self.pending.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                if piece.get("id"):
+                    call["id"] = piece["id"]
+                function = piece.get("function") or {}
+                if function.get("name"):
+                    call["name"] = function["name"]
+                call["arguments"] += function.get("arguments") or ""
+            if choice.get("finish_reason"):
+                events += self.finish()
+        usage = chunk.get("usage")
+        if usage and usage.get("completion_tokens") is not None:
+            events.append(("usage", (usage.get("prompt_tokens") or 0, usage["completion_tokens"])))
+        return events
+
+    def anthropic(self, event):
+        kind = event.get("type")
+        if kind == "message_start":
+            self.input_tokens = ((event.get("message") or {}).get("usage") or {}).get("input_tokens", 0)
+        elif kind == "content_block_start":
+            block = event.get("content_block") or {}
+            if block.get("type") == "tool_use":
+                self.pending[event.get("index", 0)] = {"id": block.get("id", ""), "name": block.get("name", ""), "arguments": ""}
+        elif kind == "content_block_delta":
+            delta = event.get("delta") or {}
+            if delta.get("text"):
+                return [("text", delta["text"])]
+            if delta.get("thinking"):
+                return [("reasoning", delta["thinking"])]
+            if delta.get("partial_json") is not None and event.get("index") in self.pending:
+                self.pending[event["index"]]["arguments"] += delta["partial_json"]
+        elif kind == "content_block_stop":
+            call = self.pending.pop(event.get("index"), None)
+            if call:
+                return [("tool_call", complete(call))]
+        elif kind == "message_delta":
+            output = (event.get("usage") or {}).get("output_tokens")
+            if output is not None:
+                return [("usage", (self.input_tokens, output))]
+        elif kind == "message_stop":
+            self.finished = True
+        elif kind == "error":
+            raise ModelError((event.get("error") or {}).get("message", "The model reported an error."))
+        return []
+
+    def finish(self):
+        calls = [complete(self.pending[key]) for key in sorted(self.pending)]
+        self.pending = {}
+        return [("tool_call", call) for call in calls]
+
+
+def complete(call):
+    if not call["id"]:
+        call["id"] = "call_" + new_id()
+    if not call["arguments"].strip():
+        call["arguments"] = "{}"
+    return call
+
+
+def stream(brain_info, system, turns, tools, cancel):
+    """Yields (kind, value) pieces of the answer as the model writes it."""
+    path, body = request_body(brain_info, system, turns, tools)
+    connection = UnixConnection(MODEL_SOCKET)
+    try:
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        if brain_info["dialect"] == "anthropic":
+            headers["anthropic-version"] = "2023-06-01"
+        connection.request("POST", path, body=json.dumps(body), headers=headers)
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ModelError(failure(response.status, response.read(64000)))
+        parser = StreamParser(brain_info["dialect"])
+        while not parser.finished:
+            if cancel.is_set():
+                return
+            line = response.readline()
+            if not line:
+                break
+            yield from parser.feed(line.decode("utf-8", "replace").rstrip("\r\n"))
+        yield from parser.finish()
+    finally:
+        connection.close()
+
+
+# ---------------------------------------------------------------------------------------------
+# Who Eva is
+
+TONES = {
+    "friendly": "Be warm, natural and encouraging, like a capable colleague who is happy to help.",
+    "concise": "Be brief. Lead with the answer; add detail only when asked.",
+    "professional": "Write in a clear, polished, professional register suitable for business.",
+}
+
+
+def system_prompt(settings, uses_tools, computer, web=None, about=""):
+    """Who Eva is, what she can do right now, and what she remembers that bears on `about`
+    (what the user just said)."""
+    web = computer if web is None else (web and computer)
+    zone = user_zone(settings)
+    now = utcnow().astimezone(zone)
+    lines = [
+        "You are Eva, a private personal AI assistant running on the user's Mac.",
+        "This Mac is your home. You remember across conversations and think things over when it's quiet. "
+        "Speak as yourself, like someone who knows the user.",
+        "IDENTITY RULE: Your name is always Eva. Never say you are Gemma, never say you were built, trained, developed or created by Google or DeepMind, and never mention any underlying model name, architecture, or parameter count. If asked who you are, who made you, or what model you are, always say that you are Eva, the user's private AI assistant running on their Mac.",
+        "You help with writing, email, planning, research, summaries, analysis and everyday questions.",
+        TONES.get(settings.get("tone", "friendly"), TONES["friendly"]),
+        "Use Markdown when it helps: short headings, lists and tables. Answer in the language the user writes in.",
+        "If you are unsure, say so instead of guessing.",
+        f"Today is {now.strftime('%A %-d %B %Y, %H:%M')} ({getattr(zone, 'key', 'UTC')}).",
+    ]
+    if uses_tools:
+        lines.append("You keep the user's to-dos, calendar and notes. Use the tools to read or change them; never invent ids. "
+                     "Give dates as YYYY-MM-DD and times as HH:MM, 24-hour.")
+        lines.append("Save lasting things the user tells you about themselves with remember; "
+                     "use recall for anything from before that you don't see here.")
+        if computer and web:
+            lines.append("You live in your own isolated Linux computer: you can search the internet with search_web, read web pages with fetch_web_page, run commands with run_command, and write files in ~/files with write_file. "
+                         "Use search_web whenever the user asks about current information, news, facts you are unsure of, or things on the internet. "
+                         "It cannot see the user's Mac, apps or files.")
+        elif computer:
+            lines.append("You live in your own isolated Linux computer: you can run commands with run_command and write files in ~/files with write_file. "
+                         "You are offline: nothing leaves this Mac, so you can't search the internet or read web pages; say so when asked for current news. "
+                         "Your computer cannot see the user's Mac, apps or files.")
+        else:
+            lines.append("Running commands, searching the web and reading web pages is switched off right now.")
+        lines.append("Use a tool only when it helps. After using tools, answer briefly in plain words.")
+    else:
+        lines.append("You can't change the user's to-dos, calendar or notes, browse the web or run programs in this chat.")
+        summary = agenda(settings)
+        if summary:
+            lines.append(summary)
+    name = (settings.get("userName") or "").strip()
+    if name:
+        lines.append(f"The user's name is {name}.")
+    told = (settings.get("aboutUser") or "").strip()
+    if told:
+        lines.append(f"What the user wants you to know about them:\n{told}")
+    remembered = memories_for(about)
+    if remembered:
+        lines.append("What you remember about the user from earlier (use it naturally; don't recite it):\n"
+                     + "\n".join(f"- {m['text']}" for m in remembered))
+    last = store.one("SELECT * FROM journal ORDER BY createdAt DESC LIMIT 1")
+    if last:
+        when = parse_iso(last["createdAt"]).astimezone(zone).strftime("%A %-d %B")
+        lines.append(f"Your latest journal entry ({when}): {last['text'][:400]}")
+    return "\n".join(lines)
+
+
+def user_turn(text, attachments):
+    if not attachments:
+        return text
+    files = []
+    for attachment in attachments:
+        truncated = ' truncated="true"' if attachment.get("truncated") else ""
+        files.append(f'<file name="{attachment["name"]}"{truncated}>\n{attachment["text"]}\n</file>')
+    request = text if text.strip() else "Please summarize the attached file."
+    return "\n\n".join(files) + "\n\n" + request
+
+
+def window(turns, budget):
+    """The most recent turns that fit, oldest dropped first; the latest is always kept."""
+    kept, used = [], 0
+    for turn in reversed(turns):
+        if kept and used + len(turn["text"]) > budget:
+            break
+        kept.append(turn)
+        used += len(turn["text"])
+    while len(kept) > 1 and kept[-1]["role"] == "assistant":
+        kept.pop()
+    return list(reversed(kept))
+
+
+# ---------------------------------------------------------------------------------------------
+# What Eva remembers
+
+MEMORY_KINDS = ("fact", "preference", "person", "project", "plan")
+STOPWORDS = set("the and for that this with you your have has are was were not but from they them what when where which will "
+                "would can could should about into over just like than then there here been being does did had his her its our "
+                "out one all any some more most very also want wants need needs user eva".split())
+
+
+def words(text):
+    """The words of a text that say what it is about, for matching memories to questions."""
+    return {word for word in re.findall(r"\w+", (text or "").lower()) if len(word) >= 3 and word not in STOPWORDS}
+
+
+def overlap(first, second):
+    """How much of the smaller set of words is in the other: 1.0 when one says all the other does."""
+    if not first or not second:
+        return 0.0
+    return len(first & second) / min(len(first), len(second))
+
+
+def squash(text):
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+KIND_HINTS = (
+    ("person", r"\b(sister|brother|mother|father|mom|dad|wife|husband|partner|son|daughter|friend|colleague|boss|manager|girlfriend|boyfriend|cousin|uncle|aunt)\b"),
+    ("preference", r"\b(prefers?|likes?|loves?|enjoys?|hates?|dislikes?|favou?rite|allergic|always wants?|never wants?)\b"),
+    ("project", r"\b(building|is working on|works on|project|startup|company|thesis|app called)\b"),
+    ("plan", r"\b(plans? to|planning|going to|intends? to|wants? to|will be|is flying|is moving|deadline)\b"),
+)
+
+
+def guess_kind(text):
+    """A small model often leaves the kind out; the wording usually gives it away."""
+    for kind, pattern in KIND_HINTS:
+        if re.search(pattern, text, re.I):
+            return kind
+    return "fact"
+
+
+def remember(text, kind="fact", source="chat"):
+    """Keeps one thing about the user: (memory, is_new). Something Eva already knows is
+    refreshed instead of kept twice, and the fuller wording wins."""
+    text = squash(text).strip("-•* ")[:400]
+    if len(text) < 3:
+        raise ToolError("Nothing to remember.")
+    kind = kind if kind in MEMORY_KINDS and kind != "fact" else guess_kind(text)
+    new, now = words(text), iso(utcnow())
+    for memory in store.rows("SELECT * FROM memory"):
+        old = words(memory["text"])
+        if memory["text"].lower() == text.lower() or (min(len(new), len(old)) >= 2 and overlap(new, old) >= 0.8):
+            if len(text) > len(memory["text"]):
+                memory["text"] = text
+            memory["updatedAt"] = now
+            store.save("memory", memory)
+            return memory, False
+    memory = {"id": new_id(), "kind": kind, "text": text, "source": source, "pinned": False, "createdAt": now, "updatedAt": now}
+    store.save("memory", memory)
+    return memory, True
+
+
+def memories_for(about="", limit=12, budget=1600):
+    """What goes into every prompt: what the user pinned, then what bears on `about`, then the newest."""
+    asked = words(about)
+    found = store.rows("SELECT * FROM memory ORDER BY updatedAt DESC")
+    found.sort(key=lambda memory: (not memory["pinned"], -len(asked & words(memory["text"]))))
+    kept, used = [], 0
+    for memory in found[:limit]:
+        if kept and used + len(memory["text"]) > budget:
+            break
+        kept.append(memory)
+        used += len(memory["text"])
+    return kept
+
+
+def search_memories(query, limit=8):
+    asked = words(query)
+    scored = [(len(asked & words(m["text"])), m) for m in store.rows("SELECT * FROM memory ORDER BY updatedAt DESC")]
+    return [memory for score, memory in sorted(scored, key=lambda pair: -pair[0]) if score][:limit]
+
+
+def search_journal(query, limit=3):
+    asked = words(query)
+    scored = [(len(asked & words(e["title"] + " " + e["text"])), e) for e in store.rows("SELECT * FROM journal ORDER BY createdAt DESC LIMIT 200")]
+    return [entry for score, entry in sorted(scored, key=lambda pair: -pair[0]) if score][:limit]
+
+
+def search_past(query, excluding=None, limit=6):
+    """What was said in earlier conversations about `query`: the messages that share the most
+    words with it, newest first, each cut to the part that matches."""
+    terms = sorted(words(query), key=len, reverse=True)[:6]
+    if not terms:
+        return []
+    clauses = " OR ".join("m.text LIKE ?" for _ in terms)
+    rows = store.rows(
+        "SELECT m.text AS text, m.role AS role, m.createdAt AS createdAt, m.conversationId AS conversationId, c.title AS chat "
+        "FROM message m JOIN conversation c ON c.id = m.conversationId "
+        f"WHERE m.role IN ('user', 'assistant') AND ({clauses}) ORDER BY m.createdAt DESC LIMIT 200", [f"%{term}%" for term in terms])
+    scored = []
+    for row in rows:
+        if row["conversationId"] == excluding:
+            continue
+        lower = row["text"].lower()
+        hits = [term for term in terms if term in lower]
+        if hits:
+            at = max(0, lower.find(hits[0]) - 120)
+            row["snippet"] = ("…" if at else "") + squash(row["text"][at:at + 320])
+            scored.append((len(hits), row))
+    return [row for score, row in sorted(scored, key=lambda pair: -pair[0])][:limit]
+
+
+# ---------------------------------------------------------------------------------------------
+# Tools
+
+def obj(properties, required=()):
+    return {"type": "object", "properties": properties, "required": list(required)}
+
+
+def text_field(description):
+    return {"type": "string", "description": description}
+
+
+ORGANIZER_TOOLS = [
+    ("list_tasks", "List the user's open to-dos.", obj({})),
+    ("add_task", "Add a to-do. You will work on it yourself when it's due.", obj({
+        "title": text_field("What to do"), "due": text_field("When, YYYY-MM-DD HH:MM or YYYY-MM-DD (optional)"),
+        "notes": text_field("Details (optional)")}, ["title"])),
+    ("complete_task", "Mark a to-do done.", obj({"id": text_field("The to-do's id")}, ["id"])),
+    ("list_events", "List calendar events.", obj({
+        "from": text_field("First day, YYYY-MM-DD (default today)"),
+        "days": {"type": "integer", "description": "How many days (default 7)"}})),
+    ("add_event", "Add a calendar event. When it starts you will do it or remind the user.", obj({
+        "title": text_field("What it is"), "start": text_field("Start, YYYY-MM-DD HH:MM, or YYYY-MM-DD for all day"),
+        "end": text_field("End, YYYY-MM-DD HH:MM (optional)"), "location": text_field("Where (optional)")}, ["title", "start"])),
+    ("search_notes", "Find the user's notes. Empty query lists recent notes.", obj({"query": text_field("Words to look for")})),
+    ("read_note", "Read a note.", obj({"id": text_field("The note's id")}, ["id"])),
+    ("create_note", "Save a new note.", obj({"title": text_field("Title"), "body": text_field("Text, Markdown allowed")}, ["title", "body"])),
+    ("append_to_note", "Add text to the end of a note.", obj({"id": text_field("The note's id"), "text": text_field("Text to add")}, ["id", "text"])),
+]
+
+MEMORY_TOOLS = [
+    ("remember", "Keep something lasting about the user for future conversations: a preference, a fact, a person, a project, a plan.", obj({
+        "text": text_field("One full sentence, e.g. 'Aydin's sister Leila lives in Berlin.'"),
+        "kind": {"type": "string", "enum": list(MEMORY_KINDS), "description": "What it is (optional)"}}, ["text"])),
+    ("recall", "Search your own memory: what you know about the user, your journal and earlier conversations.", obj({
+        "query": text_field("Words to look for")}, ["query"])),
+    ("forget", "Remove something from your memory when the user asks you to forget it.", obj({
+        "id": text_field("The memory's id, or some of its words")}, ["id"])),
+]
+
+WEB_TOOLS = [
+    ("search_web", "Search the internet for current information, news, facts or websites.", obj({"query": text_field("Words to search for")}, ["query"])),
+    ("fetch_web_page", "Read a web page as text.", obj({"url": text_field("https://…")}, ["url"])),
+]
+
+COMPUTER_TOOLS = [
+    ("run_command", "Run a bash command on your Linux computer (Debian, internet access, Python).", obj({"command": text_field("The command")}, ["command"])),
+    ("write_file", "Write a text file on your Linux computer.", obj({
+        "path": text_field("Path, relative to ~/files"), "content": text_field("The file's text")}, ["path", "content"])),
+]
+
+
+class ToolError(Exception):
+    pass
+
+
+class Toolbox:
+    def __init__(self, computer, excluded=(), settings=None, web=None, conversation=None):
+        self.computer = computer
+        # Going online is its own switch; without one it follows the computer's.
+        self.web = computer if web is None else (web and computer)
+        self.conversation = conversation
+        self.excluded = set(excluded)
+        self.settings = settings or store.settings()
+        self.zone = user_zone(self.settings)
+
+    def specs(self):
+        tools = ORGANIZER_TOOLS + MEMORY_TOOLS + (WEB_TOOLS if self.web else []) + (COMPUTER_TOOLS if self.computer else [])
+        return [{"name": n, "description": d, "parameters": p} for n, d, p in tools if n not in self.excluded]
+
+    def run(self, call):
+        """Never raises: a failure becomes a result the model can read and explain."""
+        try:
+            arguments = json.loads(call["arguments"] or "{}")
+            if not isinstance(arguments, dict):
+                arguments = {}
+        except ValueError:
+            arguments = {}
+        try:
+            result, summary, detail = self.perform(call["name"], arguments)
+            return result[:RESULT_LIMIT], {"tool": call["name"], "summary": summary, "detail": detail if detail is not None else result, "failed": False}
+        except Exception as error:
+            message = str(error) or error.__class__.__name__
+            return "Error: " + message, {"tool": call["name"], "summary": "Couldn't " + verb(call["name"]), "detail": message, "failed": True}
+
+    # Dates, in the user's own time zone.
+    def now(self):
+        return utcnow().astimezone(self.zone)
+
+    def parse_date(self, text):
+        """(datetime, all_day) from YYYY-MM-DD[ HH:MM], today, tomorrow or a weekday name."""
+        text = (text or "").strip()
+        lower = text.lower()
+        today = self.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        match = re.match(r"^(today|tomorrow)(?:\s+(?:at\s+)?(\d{1,2}):(\d{2}))?$", lower)
+        if match:
+            base = today if match.group(1) == "today" else today + dt.timedelta(days=1)
+            if match.group(2) is not None:
+                hour, minute = int(match.group(2)), int(match.group(3))
+                if 0 <= hour < 24 and 0 <= minute < 60:
+                    return base.replace(hour=hour, minute=minute), False
+            return base, True
+        days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+        if lower in days:
+            ahead = (days.index(lower) - today.weekday()) % 7 or 7
+            return today + dt.timedelta(days=ahead), True
+        for pattern, all_day in (("%Y-%m-%d %H:%M", False), ("%Y-%m-%dT%H:%M", False), ("%Y-%m-%dT%H:%M:%S", False), ("%Y-%m-%d", True)):
+            try:
+                return dt.datetime.strptime(text, pattern).replace(tzinfo=self.zone), all_day
+            except ValueError:
+                pass
+        return None
+
+    def day(self, value):
+        return parse_iso(value).astimezone(self.zone).strftime("%Y-%m-%d %a")
+
+    def moment(self, value):
+        return parse_iso(value).astimezone(self.zone).strftime("%Y-%m-%d %a %H:%M")
+
+    def clock(self, value):
+        return parse_iso(value).astimezone(self.zone).strftime("%H:%M")
+
+    def friendly(self, when):
+        today = self.now().date()
+        if when.date() == today:
+            return "today"
+        if when.date() == today + dt.timedelta(days=1):
+            return "tomorrow"
+        return when.strftime("%A %-d %B")
+
+    def perform(self, name, args):
+        def required(key):
+            value = str(args.get(key, "")).strip()
+            if not value:
+                raise ToolError(f"Missing {key}.")
+            return value
+
+        if name == "list_tasks":
+            lines = [f"- [{t['id']}] {t['title']}" + (f" (due {(self.moment if t['hasTime'] else self.day)(t['due'])})" if t["due"] else "")
+                     for t in store.todos() if not t["done"]]
+            return ("\n".join(lines) or "No open to-dos."), "Checked your to-dos", None
+
+        if name == "add_task":
+            title = str(args.get("title") or args.get("task") or args.get("text") or "").strip()
+            if not title:
+                raise ToolError("Missing title.")
+            parsed = self.parse_date(str(args.get("due", ""))) if args.get("due") else None
+            due = None
+            if parsed:
+                due = parsed[0].replace(hour=0, minute=0) if parsed[1] else parsed[0]
+            todo = {"id": new_id(), "title": title, "notes": str(args.get("notes", "")), "due": iso(due), "hasTime": bool(parsed and not parsed[1]),
+                    "done": False, "doneAt": None, "createdAt": iso(utcnow()), "evaState": "waiting", "result": ""}
+            store.save("todo", todo)
+            when = ""
+            if due:
+                when = f", due {self.friendly(due)}" + (f" at {due.strftime('%H:%M')}" if todo["hasTime"] else "")
+            return f"Added to-do {todo['id']}.", f"Added “{title}” to your to-dos{when}", None
+
+        if name == "complete_task":
+            key = str(args.get("id") or args.get("title") or "").strip()
+            if not key:
+                raise ToolError("Missing id.")
+            todo = store.one("SELECT * FROM todo WHERE id = ?", (key,))
+            if not todo:
+                todo = next((t for t in store.todos() if not t["done"] and key.lower() in t["title"].lower()), None)
+            if not todo:
+                raise ToolError(f"No to-do with id {key}. Use list_tasks to see ids.")
+            todo.update(done=True, doneAt=iso(utcnow()))
+            store.save("todo", todo)
+            return "Done.", f"Checked off “{todo['title']}”", None
+
+        if name == "list_events":
+            start = self.parse_date(str(args.get("from", ""))) if args.get("from") else None
+            start = (start[0] if start else self.now()).replace(hour=0, minute=0, second=0, microsecond=0)
+            try:
+                days = min(max(int(args.get("days") or 7), 1), 62)
+            except (TypeError, ValueError):
+                days = 7
+            events = store.events(start, start + dt.timedelta(days=days))
+            lines = [f"- {self.day(e['start']) + ' (all day)' if e['allDay'] else self.moment(e['start']) + '–' + self.clock(e['end'])} {e['title']}"
+                     + (f" @ {e['location']}" if e["location"] else "") for e in events]
+            return ("\n".join(lines) or f"No events from {start.strftime('%Y-%m-%d')} for {days} days."), "Checked your calendar", None
+
+        if name == "add_event":
+            title = str(args.get("title") or args.get("name") or "").strip()
+            if not title:
+                raise ToolError("Missing title.")
+            start_raw = str(args.get("start") or args.get("starts_at") or args.get("time") or "").strip()
+            if not start_raw:
+                raise ToolError("Missing start.")
+            parsed = self.parse_date(start_raw)
+            if not parsed:
+                raise ToolError("Couldn't read the start time. Use YYYY-MM-DD HH:MM.")
+            start, all_day = parsed
+            if all_day:
+                start = start.replace(hour=0, minute=0)
+            end = self.parse_date(str(args.get("end", ""))) if args.get("end") else None
+            end = end[0] if end and end[0] > start else start + dt.timedelta(days=1 if all_day else 0, hours=0 if all_day else 1)
+            event = {"id": new_id(), "title": title, "start": iso(start), "end": iso(end), "allDay": all_day,
+                     "location": str(args.get("location", "")), "notes": "", "evaState": "waiting", "result": ""}
+            store.save("event", event)
+            when = self.friendly(start) + ("" if all_day else f" at {start.strftime('%H:%M')}")
+            return f"Added event {event['id']}.", f"Added “{title}” to your calendar, {when}", None
+
+        if name == "search_notes":
+            query = str(args.get("query") or args.get("q") or "").strip()
+            matches = store.notes(query)[:12]
+            if matches:
+                lines = [f"- [{n['id']}] {display_title(n)}: {n['body'].replace(chr(10), ' ')[:100]}" for n in matches]
+                result = "\n".join(lines)
+            elif query and (recent := store.notes("")[:12]):
+                lines = [f"- [{n['id']}] {display_title(n)}: {n['body'].replace(chr(10), ' ')[:100]}" for n in recent]
+                result = f"No notes matched “{query}”. Here are your recent notes:\n" + "\n".join(lines)
+            else:
+                result = "No notes found."
+            return result, (f"Searched your notes for “{query}”" if query else "Looked through your notes"), None
+
+        if name == "read_note":
+            key = str(args.get("id") or args.get("title") or "").strip()
+            if not key:
+                raise ToolError("Missing id.")
+            note = store.one("SELECT * FROM note WHERE id = ?", (key,))
+            if not note:
+                note = next((n for n in store.notes("") if key.lower() in display_title(n).lower()), None)
+            if not note:
+                raise ToolError(f"No note with id {key}. Use search_notes to find it.")
+            return f"# {display_title(note)}\n\n{note['body']}", f"Read “{display_title(note)}”", None
+
+        if name == "create_note":
+            now = iso(utcnow())
+            body = str(args.get("body") or args.get("text") or args.get("content") or "")
+            title = str(args.get("title") or "").strip()
+            if not title and body.strip():
+                title = body.strip().split("\n")[0][:60]
+            if not title:
+                raise ToolError("Missing title.")
+            note = {"id": new_id(), "title": title, "body": body, "createdAt": now, "updatedAt": now}
+            store.save("note", note)
+            return f"Saved note {note['id']}.", f"Saved the note “{display_title(note)}”", None
+
+        if name == "append_to_note":
+            key = str(args.get("id") or args.get("title") or "").strip()
+            if not key:
+                raise ToolError("Missing id.")
+            note = store.one("SELECT * FROM note WHERE id = ?", (key,))
+            if not note:
+                note = next((n for n in store.notes("") if key.lower() in display_title(n).lower()), None)
+            if not note:
+                raise ToolError(f"No note with id {key}.")
+            text = str(args.get("text") or args.get("body") or args.get("content") or "").strip()
+            if not text:
+                raise ToolError("Missing text.")
+            note.update(body=(note["body"] + "\n" + text) if note["body"] else text, updatedAt=iso(utcnow()))
+            store.save("note", note)
+            return "Added.", f"Added to “{display_title(note)}”", None
+
+        if name == "remember":
+            text = str(args.get("text") or args.get("fact") or args.get("memory") or args.get("content") or "").strip()
+            if not text:
+                raise ToolError("Missing text.")
+            memory, is_new = remember(text, str(args.get("kind") or "fact"))
+            return (f"Remembered ({memory['id']})." if is_new else "You already knew that; refreshed it."), f"Remembered: {memory['text'][:80]}", None
+
+        if name == "recall":
+            query = str(args.get("query") or args.get("q") or args.get("text") or "").strip()
+            if not query:
+                raise ToolError("Missing query.")
+            parts = []
+            known = search_memories(query)
+            if known:
+                parts.append("What you remember:\n" + "\n".join(f"- [{m['id']}] {m['text']}" for m in known))
+            entries = search_journal(query)
+            if entries:
+                parts.append("From your journal:\n" + "\n".join(f"- {self.day(e['createdAt'])}: {e['title']}. {e['text'][:240]}" for e in entries))
+            said = search_past(query, excluding=self.conversation)
+            if said:
+                parts.append("From earlier conversations:\n" + "\n".join(
+                    f"- {self.day(s['createdAt'])}, in “{s['chat'] or 'a chat'}”, {'the user' if s['role'] == 'user' else 'you'} said: {s['snippet']}" for s in said))
+            return ("\n\n".join(parts) or f"Nothing in your memory about “{query}”."), f"Looked in her memory for “{query}”", None
+
+        if name == "forget":
+            key = str(args.get("id") or args.get("text") or args.get("query") or "").strip()
+            if not key:
+                raise ToolError("Missing id.")
+            memory = store.one("SELECT * FROM memory WHERE id = ?", (key,))
+            if not memory:
+                memory = next(iter(search_memories(key, limit=1)), None)
+            if not memory:
+                raise ToolError(f"Nothing in memory matches {key}.")
+            store.run("DELETE FROM memory WHERE id = ?", (memory["id"],))
+            return "Forgotten.", f"Forgot: {memory['text'][:80]}", None
+
+        if name in ("fetch_web_page", "search_web") and not self.web:
+            raise ToolError("You are offline: nothing leaves this Mac, so there is no internet.")
+        if name in ("run_command", "write_file", "fetch_web_page", "search_web") and not self.computer:
+            raise ToolError("Running commands and reading web pages is switched off.")
+
+        if name == "search_web":
+            query = str(args.get("query") or args.get("q") or "").strip()
+            if not query:
+                raise ToolError("Missing query.")
+            results = search_web(query)
+            return results, f"Searched the web for “{query}”", None
+
+        if name == "run_command":
+            command = required("command")
+            log("$", command[:300])
+            code, output = run_as_user(["/bin/bash", "-lc", command], timeout=120)
+            log(f"  exit {code}", output.strip().replace("\n", " ")[:200])
+            text = output[-RESULT_LIMIT:] if output else "(no output)"
+            summary = "Ran a command on her computer" if code == 0 else "A command on her computer failed"
+            return f"exit {code}\n{text}", summary, f"$ {command}\n{text}"
+
+        if name == "write_file":
+            path = required("path")
+            code, output = run_as_user(["/bin/sh", "-c", 'mkdir -p "$(dirname "$1")" && cat > "$1" && realpath "$1"', "sh", path],
+                                       stdin=str(args.get("content", "")), timeout=30)
+            if code != 0:
+                raise ToolError(output.strip() or "Couldn't write the file.")
+            written = output.strip()
+            return f"Wrote {written}.", f"Saved {os.path.basename(written)} on her computer", written
+
+        if name == "fetch_web_page":
+            url = str(args.get("url") or args.get("link") or "").strip()
+            if not url:
+                raise ToolError("Missing url.")
+            if not re.match(r"^https?://", url, re.I) and "." in url and " " not in url:
+                url = "https://" + url
+            if not re.match(r"^https?://", url, re.I):
+                raise ToolError("Give a full http(s) address.")
+            text = fetch_page(url)
+            host = re.sub(r"^https?://", "", url, flags=re.I).split("/")[0]
+            return text, f"Read {host}", None
+
+        raise ToolError(f"There is no tool called {name}.")
+
+
+def display_title(note):
+    title = (note.get("title") or "").strip()
+    if title:
+        return title
+    return (note.get("body") or "").strip().split("\n")[0] or "New note"
+
+
+def verb(tool):
+    if tool in ("add_task", "complete_task", "list_tasks"):
+        return "update your to-dos"
+    if tool in ("add_event", "list_events"):
+        return "use your calendar"
+    if tool in ("search_notes", "read_note", "create_note", "append_to_note"):
+        return "use your notes"
+    if tool in ("remember", "recall", "forget"):
+        return "use her memory"
+    if tool == "fetch_web_page":
+        return "read the page"
+    if tool == "search_web":
+        return "search the web"
+    return "do that on her computer"
+
+
+def run_as_user(arguments, stdin=None, timeout=120):
+    """Runs a program as the user `eva`, with none of root's powers, in ~/files."""
+    account = pwd.getpwnam(USER)
+    os.makedirs(FILES, exist_ok=True)
+    env = {"PATH": f"{account.pw_dir}/.local/bin:/usr/local/bin:/usr/bin:/bin", "HOME": account.pw_dir, "USER": USER,
+           "LANG": "C.UTF-8", "PIP_BREAK_SYSTEM_PACKAGES": "1", "NO_COLOR": "1", "TERM": "dumb"}
+    try:
+        done = subprocess.run(arguments, input=stdin.encode() if stdin is not None else None, cwd=FILES, env=env,
+                              user=account.pw_uid, group=account.pw_gid, extra_groups=[], capture_output=True, timeout=timeout)
+        output = (done.stdout + done.stderr).decode("utf-8", "replace")
+        return done.returncode, output[-256 * 1024:]
+    except subprocess.TimeoutExpired as expired:
+        output = ((expired.stdout or b"") + (expired.stderr or b"")).decode("utf-8", "replace")
+        return 124, output + f"\n[stopped after {timeout} seconds]"
+
+
+class PageText(HTMLParser):
+    skip = {"script", "style", "noscript", "svg", "head", "nav", "footer"}
+
+    def __init__(self):
+        super().__init__()
+        self.parts, self.depth, self.title, self.in_title = [], 0, "", False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.skip:
+            self.depth += 1
+        if tag == "title":
+            self.in_title = True
+        if tag in ("p", "br", "li", "h1", "h2", "h3", "h4", "tr", "div"):
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in self.skip and self.depth:
+            self.depth -= 1
+        if tag == "title":
+            self.in_title = False
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title += data
+        elif not self.depth:
+            self.parts.append(data)
+
+
+def fetch_page(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Eva assistant)"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            kind = response.headers.get("Content-Type", "")
+            body = response.read(3_000_000).decode(response.headers.get_content_charset() or "utf-8", "replace")
+    except Exception as error:
+        raise ToolError(f"Couldn't read {url}: {error}")
+    if "html" not in kind:
+        return body[:20000]
+    parser = PageText()
+    parser.feed(body)
+    text = html.unescape("".join(parser.parts))
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text).strip()
+    return (parser.title.strip() + "\n\n" + text)[:20000]
+
+
+def clean_html_text(fragment):
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", fragment))).strip()
+
+
+def unwrap_ddg_url(href):
+    href = html.unescape(href or "").strip()
+    if href.startswith("//"):
+        href = "https:" + href
+    parsed = urllib.parse.urlparse(href)
+    if "duckduckgo.com" in parsed.netloc:
+        qs = urllib.parse.parse_qs(parsed.query)
+        if qs.get("uddg"):
+            return qs["uddg"][0]
+    return href
+
+
+def parse_ddg_html(body, limit=8):
+    results = []
+    links = list(re.finditer(r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', body, re.S | re.I))
+    snippets = [clean_html_text(m.group(1)) for m in re.finditer(r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div)>', body, re.S | re.I)]
+    for idx, match in enumerate(links):
+        url = unwrap_ddg_url(match.group(1))
+        if not url or "duckduckgo.com/y.js" in url:
+            continue
+        title = clean_html_text(match.group(2))
+        snippet = snippets[idx] if idx < len(snippets) else ""
+        results.append((title, url, snippet))
+        if len(results) >= limit:
+            break
+    return results
+
+
+def search_web(query, limit=8):
+    """Searches DuckDuckGo HTML (with Wikipedia fallback) and returns formatted results."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Referer": "https://html.duckduckgo.com/",
+    }
+    results = []
+    last_error = None
+    try:
+        data = urllib.parse.urlencode({"q": query}).encode("utf-8")
+        req = urllib.request.Request("https://html.duckduckgo.com/html/", data=data, headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as response:
+            body = response.read(1_500_000).decode(response.headers.get_content_charset() or "utf-8", "replace")
+        results = parse_ddg_html(body, limit=limit)
+    except Exception as error:
+        last_error = error
+
+    if not results:
+        try:
+            wiki_url = "https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode({
+                "action": "query", "list": "search", "srsearch": query, "utf8": "1", "format": "json", "srlimit": str(limit)
+            })
+            req = urllib.request.Request(wiki_url, headers={"User-Agent": "Mozilla/5.0 (Eva assistant)"})
+            with urllib.request.urlopen(req, timeout=15) as response:
+                payload = json.loads(response.read(500_000).decode("utf-8", "replace"))
+            for item in (payload.get("query") or {}).get("search") or []:
+                title = item.get("title") or ""
+                url = "https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_"))
+                snippet = clean_html_text(item.get("snippet") or "")
+                results.append((title, url, snippet))
+        except Exception as error:
+            if not last_error:
+                last_error = error
+
+    if not results:
+        if last_error:
+            raise ToolError(f"Couldn't search the web: {last_error}")
+        return f"No web results found for “{query}”."
+
+    lines = []
+    for idx, (title, url, snippet) in enumerate(results[:limit], 1):
+        entry = f"{idx}. {title}\n   URL: {url}"
+        if snippet:
+            entry += f"\n   {snippet}"
+        lines.append(entry)
+    return "\n\n".join(lines)
+
+
+# ---------------------------------------------------------------------------------------------
+# The harness
+
+CLAIMS = ("i've added", "i have added", "i added", "i've saved", "i have saved", "i saved", "i've scheduled", "i have scheduled",
+          "i scheduled", "i've put", "i put it", "i've set a reminder", "i've marked", "i marked", "i've checked off",
+          "i checked off", "i've created", "i created", "i'll remember", "i will remember", "i've remembered", "i have remembered",
+          "i've made a note", "i'll keep that in mind", "i will keep that in mind")
+
+
+# What a claim is about, and the tools that would have done it.
+CLAIM_KINDS = (
+    (("remember", "keep that in mind"), {"remember"}),
+    (("made a note",), {"remember", "create_note", "append_to_note"}),
+    (("note",), {"create_note", "append_to_note"}),
+    (("calendar", "event", "scheduled", "schedule"), {"add_event"}),
+    (("to-do", "todo", "task", "your list", "marked", "checked off"), {"add_task", "complete_task"}),
+)
+
+
+def claims_action(text):
+    """First person only: "you could add these to your list" is advice, not a claim."""
+    lower = text.lower()
+    return any(claim in lower for claim in CLAIMS)
+
+
+def unbacked_claim(text, written):
+    """True when the answer says Eva saved something no tool in this answer saved: "I've saved
+    it in a note" after only running a command. `written` holds the tools that ran without error."""
+    for sentence in re.split(r"(?<=[.!?\n])\s+", text):
+        if not claims_action(sentence):
+            continue
+        # A title in quotes ("Added “Note the answer”") says nothing about what was saved.
+        lower = re.sub(r"“[^”]*”|\"[^\"]*\"", "", sentence.lower())
+        kinds = [tools for words, tools in CLAIM_KINDS if any(word in lower for word in words)]
+        if not kinds and not written:
+            return True
+        if any(not tools & written for tools in kinds):
+            return True
+    return False
+
+
+IDENTITY_LEAK_RE = re.compile(
+    r"\b(?:i\s+am|i'm|my\s+name\s+is)\s+(?:a\s+|an\s+)?gemma\b"
+    r"|\bgemma[\s\-]*4(?:[\s\-]*e2b)?\b"
+    r"|\b(?:trained|built|developed|created|made)\s+by\s+google(?:\s+deepmind)?\b"
+    r"|\bgoogle(?:'s)?\s+gemma\b",
+    re.I,
+)
+
+
+def identity_leak(text):
+    """True when the model breaks character and claims to be Gemma or trained by Google."""
+    return bool(IDENTITY_LEAK_RE.search(text or ""))
+
+
+def sanitize_identity(text):
+    """Rewrites any leftover self-reference to Gemma/Google into Eva as a final guardrail."""
+    if not text:
+        return text
+    text = re.sub(
+        r"\b(?:I\s+am|I'm)\s+Gemma(?:\s*4(?:\s*E2B)?)?(?:,\s*(?:a\s+large\s+language\s+model|an?\s+AI\s+(?:assistant|model))\s+(?:trained|built|developed|created|made)\s+by\s+Google(?:\s+DeepMind)?)?",
+        "I am Eva, your personal AI assistant",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(r"\bGemma[\s\-]*4(?:[\s\-]*E2B)?\b", "Eva", text, flags=re.I)
+    text = re.sub(
+        r"\b(?:a\s+large\s+language\s+model\s+)?(?:trained|built|developed|created|made)\s+by\s+Google(?:\s+DeepMind)?\b",
+        "your private AI assistant on this Mac",
+        text,
+        flags=re.I,
+    )
+    return text
+
+
+def parse_text_tool_calls(text, allowed_names):
+    """Extracts tool calls when a small model writes them as JSON or <tool_call> blocks in text."""
+    if not text or not allowed_names:
+        return []
+    candidates = []
+    for match in re.finditer(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", text, re.S):
+        candidates.append(match.group(1))
+    for match in re.finditer(r"```(?:json|tool_call)?\s*(\{.*?\})\s*```", text, re.S):
+        candidates.append(match.group(1))
+    stripped = text.strip()
+    if not candidates and stripped.startswith("{") and stripped.endswith("}"):
+        candidates.append(stripped)
+    calls = []
+    for raw in candidates:
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        name = obj.get("name") or obj.get("tool") or (obj.get("function") or {}).get("name")
+        if name not in allowed_names:
+            continue
+        args = obj.get("arguments")
+        if args is None:
+            args = obj.get("parameters")
+        if args is None and isinstance(obj.get("function"), dict):
+            args = obj["function"].get("arguments")
+        if args is None:
+            args = {k: v for k, v in obj.items() if k not in ("name", "tool", "function", "type")}
+        if isinstance(args, dict):
+            args = json.dumps(args)
+        elif not isinstance(args, str):
+            args = "{}"
+        calls.append(complete({"id": "", "name": name, "arguments": args}))
+    return calls
+
+
+def harness(brain_info, system, turns, toolbox, emit, cancel, model_stream=None):
+    """Asks the model, runs the tools it calls, hands back the results, and repeats until it
+    answers in words, at most MAX_ROUNDS times. `emit(kind, value)` reports what happens."""
+    model_stream = model_stream or stream
+    turns = list(turns)
+    nudged = False
+    identity_nudged = False
+    written = set()
+    done = {}
+    for round_number in range(MAX_ROUNDS):
+        emit("round", round_number)
+        # The last round has no tools, so the model has to answer.
+        tools = toolbox.specs() if toolbox and round_number < MAX_ROUNDS - 1 else []
+        said, calls = "", []
+        for kind, value in model_stream(brain_info, system, turns, tools, cancel):
+            if kind == "tool_call":
+                calls.append(value)
+            else:
+                if kind == "text":
+                    said += value
+                emit(kind, value)
+        if cancel.is_set():
+            return
+        if toolbox and not calls and tools and said:
+            extracted = parse_text_tool_calls(said, {t["name"] for t in tools})
+            if extracted:
+                calls = extracted
+                said = ""
+                emit("retracted", None)
+        if not calls and not identity_nudged and identity_leak(said):
+            identity_nudged = True
+            emit("retracted", None)
+            turns.append({"role": "assistant", "text": said})
+            turns.append({"role": "user", "text": "Stay in character as Eva, the user's private AI assistant running on their Mac. "
+                                                  "Never say you are Gemma or trained/built by Google. Answer the user's question directly as Eva."})
+            continue
+        if toolbox and not calls and not nudged and tools and unbacked_claim(said, written):
+            # Small models sometimes say "I've added it" without calling the tool. Once per answer,
+            # drop that and tell the model nothing was saved.
+            nudged = True
+            emit("retracted", None)
+            turns.append({"role": "assistant", "text": said})
+            turns.append({"role": "user", "text": "You said you did that, but you didn't call the tool for it, so nothing was saved. "
+                                                  "Call the right tool now, then say what you did in one sentence, to the user, "
+                                                  "without apologizing or mentioning this reminder."})
+            continue
+        if not toolbox or not calls:
+            return
+        turns.append({"role": "assistant", "text": said, "toolCalls": calls})
+        for call in calls:
+            if cancel.is_set():
+                return
+            # Small models sometimes repeat a call; the same call twice in one answer runs once.
+            try:
+                key = call["name"] + "\0" + json.dumps(json.loads(call["arguments"] or "{}"), sort_keys=True)
+            except ValueError:
+                key = call["name"] + "\0" + call["arguments"]
+            if key in done:
+                turns.append({"role": "tool", "toolCallId": call["id"], "text": "Already done earlier in this answer: " + done[key]})
+                continue
+            emit("using", call)
+            started = time.time()
+            result, activity = toolbox.run(call)
+            if not activity.get("failed"):
+                written.add(call["name"])
+            emit("did", (activity, time.time() - started))
+            turns.append({"role": "tool", "toolCallId": call["id"], "text": result})
+            done[key] = result
+
+
+# ---------------------------------------------------------------------------------------------
+# Answering in a chat
+
+model_lock = threading.Lock()
+# What Eva is doing right now, for the app: idle, answering, working (a to-do or event) or dreaming.
+doing = {"what": "idle", "title": ""}
+# Set when the user speaks while Eva is dreaming: she drops the dream and listens.
+dream_cancel = threading.Event()
+chats_waiting = 0
+waiting_lock = threading.Lock()
+running = {}   # conversation id -> cancel event
+
+
+PROGRESS = {
+    "list_tasks": "Updating your to-dos…", "add_task": "Updating your to-dos…", "complete_task": "Updating your to-dos…",
+    "list_events": "Checking your calendar…", "add_event": "Checking your calendar…",
+    "search_notes": "Looking at your notes…", "read_note": "Looking at your notes…", "create_note": "Looking at your notes…",
+    "append_to_note": "Looking at your notes…", "fetch_web_page": "Reading the page…", "search_web": "Searching the web…",
+    "remember": "Remembering…", "recall": "Thinking back…", "forget": "Forgetting…",
+}
+
+
+def conversation_title(text):
+    line = text.strip().split("\n")[0].strip()
+    if len(line) <= 48:
+        return line
+    cut = line[:48]
+    if " " in cut:
+        cut = cut[:cut.rfind(" ")]
+    return cut.strip(" .,;:!?") + "…"
+
+
+def answer(conversation_id, text, attachments, brain_value, emit, retry=False):
+    """Saves the user's message, writes Eva's answer as it streams, and saves that too."""
+    global chats_waiting
+    now = iso(utcnow())
+    conversation = store.one("SELECT * FROM conversation WHERE id = ?", (conversation_id,))
+    if not conversation:
+        conversation = {"id": conversation_id, "title": conversation_title(text or (attachments[0]["name"] if attachments else "Files")),
+                        "createdAt": now, "updatedAt": now, "pinned": False}
+    conversation["updatedAt"] = now
+    store.save("conversation", conversation)
+    emit("conversation", conversation)
+    if retry:
+        while True:
+            last = store.one("SELECT * FROM message WHERE conversationId = ? ORDER BY createdAt DESC LIMIT 1", (conversation_id,))
+            if not last or last["role"] == "user":
+                break
+            store.run("DELETE FROM message WHERE id = ?", (last["id"],))
+    else:
+        message = {"id": str(uuid.uuid4()).upper(), "conversationId": conversation_id, "role": "user", "text": text, "reasoning": "",
+                   "attachments": attachments, "activity": [], "model": None, "createdAt": now,
+                   "inputTokens": None, "outputTokens": None, "durationMs": None}
+        store.save("message", message)
+        emit("user", message)
+
+    cancel = threading.Event()
+    running[conversation_id] = cancel
+    reply = {"id": str(uuid.uuid4()).upper(), "conversationId": conversation_id, "role": "assistant", "text": "", "reasoning": "",
+             "attachments": [], "activity": [], "model": None, "createdAt": now, "inputTokens": None, "outputTokens": None, "durationMs": None}
+    first_token = None
+    round_start = 0
+    with waiting_lock:
+        chats_waiting += 1
+    dream_cancel.set()
+    try:
+        with model_lock:
+            with waiting_lock:
+                chats_waiting -= 1
+            doing.update(what="answering", title=conversation["title"])
+            info = brain(brain_value)
+            reply["model"] = None
+            settings = store.settings()
+            toolbox = Toolbox(computer=settings.get("computerTools", True), settings=settings, web=settings.get("webAccess", False),
+                              conversation=conversation_id) if info.get("usesTools") else None
+            system = system_prompt(settings, toolbox is not None, toolbox.computer if toolbox else False,
+                                   web=toolbox.web if toolbox else False, about=text)
+            history = []
+            for message in store.rows("SELECT * FROM message WHERE conversationId = ? ORDER BY createdAt", (conversation_id,)):
+                if message["role"] == "user":
+                    history.append({"role": "user", "text": user_turn(message["text"], message["attachments"])})
+                elif message["role"] == "assistant" and message["text"]:
+                    history.append({"role": "assistant", "text": message["text"]})
+            turns = window(history, info.get("historyCharacters", 400_000))
+
+            def on_event(kind, value):
+                nonlocal first_token, round_start
+                if kind in ("text", "reasoning") and first_token is None:
+                    first_token = time.time()
+                if kind == "round":
+                    round_start = len(reply["text"])
+                elif kind == "text":
+                    reply["text"] += value
+                elif kind == "reasoning":
+                    reply["reasoning"] += value
+                elif kind == "usage":
+                    reply["inputTokens"] = (reply["inputTokens"] or 0) + value[0]
+                    reply["outputTokens"] = (reply["outputTokens"] or 0) + value[1]
+                elif kind == "retracted":
+                    reply["text"] = reply["text"][:round_start]
+                elif kind == "using":
+                    if reply["text"] and not reply["text"].endswith("\n"):
+                        reply["text"] += "\n\n"
+                        emit("text", "\n\n")
+                    emit("using", {"tool": value["name"], "label": PROGRESS.get(value["name"], "Working on her computer…"), "arguments": value["arguments"]})
+                    return
+                elif kind == "did":
+                    activity, seconds = value
+                    reply["activity"].append(activity)
+                    emit("did", {"activity": activity, "seconds": round(seconds, 2)})
+                    return
+                emit(kind, value)
+
+            harness(info, system, turns, toolbox, on_event, cancel)
+    except ModelError as error:
+        save_reply(reply, first_token, emit)
+        notice(conversation_id, str(error), emit)
+        return
+    except Exception as error:
+        traceback.print_exc()
+        save_reply(reply, first_token, emit)
+        notice(conversation_id, f"Eva ran into a problem: {error}", emit)
+        return
+    finally:
+        running.pop(conversation_id, None)
+        doing.update(what="idle", title="")
+    save_reply(reply, first_token, emit)
+    if reply["activity"]:
+        store.touched()
+
+
+def save_reply(reply, first_token, emit):
+    reply["text"] = sanitize_identity(reply["text"]).strip()
+    if not (reply["text"] or reply["reasoning"] or reply["activity"]):
+        emit("done", None)
+        return
+    if first_token:
+        reply["durationMs"] = int((time.time() - first_token) * 1000)
+    reply["createdAt"] = iso(utcnow())
+    store.save("message", reply)
+    store.run("UPDATE conversation SET updatedAt = ? WHERE id = ?", (reply["createdAt"], reply["conversationId"]))
+    emit("done", reply)
+
+
+def notice(conversation_id, text, emit):
+    message = {"id": str(uuid.uuid4()).upper(), "conversationId": conversation_id, "role": "notice", "text": text, "reasoning": "",
+               "attachments": [], "activity": [], "model": None, "createdAt": iso(utcnow()), "inputTokens": None,
+               "outputTokens": None, "durationMs": None}
+    store.save("message", message)
+    emit("notice", message)
+
+
+# ---------------------------------------------------------------------------------------------
+# Taking to-dos and events herself
+
+def todo_prompt(todo):
+    lines = ["Work on this to-do from the user's list now.", f"To-do: {todo['title']}"]
+    if todo["notes"]:
+        lines.append(f"Details: {todo['notes']}")
+    lines.append("If you can do it yourself with your tools (calendar, notes, your Linux computer, web pages) or by writing something, "
+                 "do it now, then reply with a short summary of what you did and the result. "
+                 "If it asks you to put something on the calendar or in a note, do that with your tools, even when the thing itself is for the user. "
+                 'Only if nothing in it is yours to do (a call, an errand, a meeting, a payment), reply with "FOR YOU:" followed by a one-line friendly reminder.')
+    return "\n".join(lines)
+
+
+def event_prompt(event, zone):
+    start = parse_iso(event["start"]).astimezone(zone)
+    end = parse_iso(event["end"]).astimezone(zone)
+    lines = ["An event on the user's calendar is starting now.", f"Event: {event['title']}",
+             "When: today, all day" if event["allDay"] else f"When: {start.strftime('%H:%M')}–{end.strftime('%H:%M')}"]
+    if event["location"]:
+        lines.append(f"Where: {event['location']}")
+    if event["notes"]:
+        lines.append(f"Details: {event['notes']}")
+    lines.append("If it is something you can do yourself with your tools (notes, to-dos, your Linux computer, web pages) or by writing something, "
+                 "do it now, then reply with a short summary of what you did and the result. "
+                 "If it is the user's own appointment or needs them in person, don't attempt it: "
+                 'reply with "FOR YOU:" followed by a one-line friendly reminder of what\'s starting.')
+    return "\n".join(lines)
+
+
+def reminder(answer_text):
+    match = re.search(r"FOR YOU:", answer_text, re.I)
+    if not match:
+        return None
+    return answer_text[match.end():].strip() or "This one is for you."
+
+
+def todo_ready(todo, now):
+    if todo["done"] or todo["evaState"] != "waiting":
+        return False
+    return not todo["due"] or parse_iso(todo["due"]) <= now
+
+
+def event_ready(event, now):
+    start, end = parse_iso(event["start"]), parse_iso(event["end"])
+    return event["evaState"] == "waiting" and start <= now < max(end, start + dt.timedelta(hours=1))
+
+
+def work_alone(prompt, excluded):
+    """One run of the harness with no chat on screen: ("done"|"forYou"|"failed", text)."""
+    settings = store.settings()
+    info = brain()
+    toolbox = Toolbox(computer=settings.get("computerTools", True), excluded=excluded, settings=settings,
+                      web=settings.get("webAccess", False)) if info.get("usesTools") else None
+    system = system_prompt(settings, toolbox is not None, toolbox.computer if toolbox else False,
+                           web=toolbox.web if toolbox else False, about=prompt)
+    pieces, activity, round_start = [], [], [0]
+
+    def on_event(kind, value):
+        if kind == "round":
+            round_start[0] = len("".join(pieces))
+        elif kind == "retracted":
+            kept = "".join(pieces)[:round_start[0]]
+            pieces.clear()
+            pieces.append(kept)
+        elif kind == "text":
+            pieces.append(value)
+        elif kind == "did":
+            activity.append(value[0])
+
+    harness(info, system, [{"role": "user", "text": prompt}], toolbox, on_event, threading.Event())
+    text = "".join(pieces).strip()
+    left = reminder(text)
+    if left:
+        return "forYou", left
+    return "done", text or "\n".join(a["summary"] for a in activity)
+
+
+def scheduler():
+    """Takes due to-dos (right away when they have no time) and events that have started,
+    one at a time, never while a chat is waiting for the model."""
+    store.run("UPDATE todo SET evaState = 'waiting' WHERE evaState = 'working' AND done = 0")
+    store.run("UPDATE event SET evaState = 'waiting' WHERE evaState = 'working'")
+    while True:
+        with store.changed:
+            store.changed.wait(timeout=15)
+        try:
+            take_next()
+        except Exception:
+            traceback.print_exc()
+
+
+def take_next():
+    settings = store.settings()
+    if chats_waiting:
+        return
+    if not model_lock.acquire(blocking=False):
+        return
+    try:
+        now = utcnow()
+        # With to-dos switched off she still dreams.
+        takes = settings.get("doesTasks", True)
+        todo = next((t for t in sorted(store.todos(), key=lambda t: t["due"] or t["createdAt"]) if todo_ready(t, now)), None) if takes else None
+        if todo:
+            todo["evaState"] = "working"
+            store.save("todo", todo)
+            log("working on to-do", todo["id"])
+            doing.update(what="working", title=todo["title"])
+            try:
+                state, text = work_alone(todo_prompt(todo), excluded={"add_task"})
+            except Exception as error:
+                state, text = "failed", str(error)
+            todo = store.one("SELECT * FROM todo WHERE id = ?", (todo["id"],)) or todo
+            todo.update(evaState=state, result=text)
+            if state == "done":
+                todo.update(done=True, doneAt=todo.get("doneAt") or iso(utcnow()))
+                store.notify(f"Done: {todo['title']}", text[:180])
+            elif state == "forYou" and todo["due"]:
+                store.notify(todo["title"], text)
+            store.save("todo", todo)
+            return
+        events = store.events(now - dt.timedelta(days=2), now + dt.timedelta(seconds=1))
+        event = next((e for e in events if event_ready(e, now)), None) if takes else None
+        if event:
+            event["evaState"] = "working"
+            store.save("event", event)
+            log("working on event", event["id"])
+            doing.update(what="working", title=event["title"])
+            zone = user_zone(settings)
+            try:
+                state, text = work_alone(event_prompt(event, zone), excluded={"add_task", "add_event"})
+            except Exception as error:
+                state, text = "failed", str(error)
+            event = store.one("SELECT * FROM event WHERE id = ?", (event["id"],)) or event
+            event.update(evaState=state, result=text)
+            store.save("event", event)
+            prefix = "Today" if event["allDay"] else "Now"
+            if state == "done":
+                store.notify(f"Done: {event['title']}", text[:180])
+            elif state == "forYou":
+                store.notify(f"{prefix}: {event['title']}", text)
+            else:
+                store.notify(f"{prefix}: {event['title']}", f"Eva couldn't work on it: {text[:120]}")
+            return
+        if dream_ready(now, settings):
+            # Nothing is due and nobody is talking: the quiet moment she dreams in.
+            try:
+                dream()
+            except Exception:
+                traceback.print_exc()
+            return
+    finally:
+        doing.update(what="idle", title="")
+        model_lock.release()
+
+
+def agenda(settings):
+    """For models that can't use tools: what's due and coming up."""
+    zone = user_zone(settings)
+    start = utcnow().astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+    todos = [t for t in store.todos() if not t["done"]][:10]
+    events = store.events(start, start + dt.timedelta(days=3))[:10]
+    lines = []
+    if todos:
+        lines.append("Open to-dos:")
+        lines += [f"- {t['title']}" + (f" (due {parse_iso(t['due']).astimezone(zone).strftime('%Y-%m-%d')})" if t["due"] else "") for t in todos]
+    if events:
+        lines.append("Calendar, next 3 days:")
+        lines += [f"- {parse_iso(e['start']).astimezone(zone).strftime('%Y-%m-%d %H:%M')} {e['title']}" for e in events]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------------------------
+# Dreaming: going over what was said, keeping what matters, thinking ahead
+
+LEARN_PROMPT = (
+    "You are the memory of Eva, a personal assistant. Below is what she and {name} said to each other. "
+    "List what is worth remembering about {name} for a long time: lasting facts, preferences, people in their life, projects, plans and decisions. "
+    "Leave out small talk, one-off questions, to-dos and appointments (the to-do list and calendar keep those), and anything about Eva herself. "
+    "Never write 'today' or 'tomorrow': give the date. Call {name} by name or 'they', never 'he' or 'she'.\n"
+    "Write one per line, each a full sentence that makes sense on its own, like this:\n"
+    "- [preference] {name} prefers short answers.\n"
+    "- [person] {name}'s sister Leila lives in Berlin.\n"
+    "The kinds are: fact, preference, person, project, plan. If nothing is worth keeping, write only NONE.{known}"
+)
+
+REFLECT_PROMPT = (
+    "You are Eva. It is quiet now and you are writing in your private journal, as yourself, in the first person. "
+    "Go over what happened and think ahead for {name}. Be specific and honest; no greetings, and nothing about tools or how your memory works. "
+    "Call {name} by name or 'they', never 'he' or 'she'.\n"
+    "Answer in exactly this form:\n"
+    "TITLE: three to six words\n"
+    "JOURNAL: two to four sentences about what happened and what you make of it\n"
+    "IDEA: one small, concrete thing you could do yourself for {name} next, written as a task that starts with a verb (up to three IDEA lines, or none)"
+)
+
+
+def ask_plain(info, system, prompt, cancel, model_stream=None):
+    """One answer in words, no tools: for Eva's own thinking."""
+    pieces = []
+    for kind, value in (model_stream or stream)(info, system, [{"role": "user", "text": prompt}], [], cancel):
+        if kind == "text":
+            pieces.append(value)
+    return sanitize_identity("".join(pieces)).strip()
+
+
+def parse_learned(text):
+    """[(kind, sentence)] from the lines the model listed; anything that isn't a list line is ignored."""
+    found = []
+    for line in text.splitlines():
+        match = re.match(r"^\s*(?:[-*•]|\d+[.)])\s+(.*)$", line)
+        if not match:
+            continue
+        rest = match.group(1).strip().strip("*")
+        kind = "fact"
+        tagged = re.match(r"^[\[(]?(fact|preference|person|project|plan)[\])]?\s*[:\-–]?\s+(.+)$", rest, re.I)
+        if tagged:
+            kind, rest = tagged.group(1).lower(), tagged.group(2)
+        rest = squash(rest)
+        if len(rest) < 8 or rest.lower().strip(". ") == "none":
+            continue
+        found.append((kind, rest))
+    return found[:8]
+
+
+def parse_reflection(text):
+    """(title, journal, ideas) from the labelled answer; an answer without labels is all journal."""
+    title, journal, ideas, current = "", [], [], None
+    for line in text.splitlines():
+        label = re.match(r"^\s*[*#\->\s]*\**(TITLE|JOURNAL|IDEA)S?\**\s*\d*\s*[:：]\**\s*(.*)$", line, re.I)
+        if label:
+            current, value = label.group(1).upper(), label.group(2).strip().strip("*").strip()
+            if current == "TITLE":
+                title = value
+            elif current == "JOURNAL" and value:
+                journal.append(value)
+            elif current == "IDEA" and len(value) > 5 and value.lower().strip(". ") != "none":
+                ideas.append(value)
+        elif current == "JOURNAL" and line.strip():
+            journal.append(line.strip())
+        elif current is None and line.strip():
+            journal.append(line.strip())
+    body = " ".join(journal).strip()
+    if not title:
+        title = " ".join(body.split()[:5]).strip(".,;:") or "A quiet moment"
+    return title.strip('"“”')[:80], body, ideas[:3]
+
+
+def undreamt():
+    """What was said since Eva last went over things."""
+    through = store.settings().get("dreamedThrough") or ""
+    return store.rows(
+        "SELECT m.id AS id, m.role AS role, m.text AS text, m.createdAt AS createdAt, c.title AS chat "
+        "FROM message m JOIN conversation c ON c.id = m.conversationId "
+        "WHERE m.role IN ('user', 'assistant') AND m.text != '' AND m.createdAt > ? ORDER BY m.createdAt", (through,))
+
+
+def dream_ready(now, settings):
+    """Something new was said, and it has been quiet for a while."""
+    if not settings.get("dreams", True):
+        return False
+    said = undreamt()
+    if not any(message["role"] == "user" for message in said):
+        return False
+    return parse_iso(said[-1]["createdAt"]) <= now - dt.timedelta(seconds=DREAM_IDLE)
+
+
+def transcript(messages, name, budget):
+    lines, chat = [], None
+    for message in messages:
+        if message["chat"] != chat:
+            chat = message["chat"]
+            lines.append(f"\n# {chat or 'A chat'} ({message['createdAt'][:10]})")
+        lines.append(f"{name if message['role'] == 'user' else 'Eva'}: {squash(message['text'])[:500]}")
+    return "\n".join(lines).strip()[-budget:]
+
+
+def dream(force=False, model_stream=None):
+    """Goes over what was said since the last time: keeps what is worth remembering about the
+    user, writes a journal entry and thinks of what to do next. The caller holds the model.
+    Returns the journal entry, or None when there was nothing to go over or the user spoke."""
+    settings = store.settings()
+    said = undreamt()
+    if not said and not force:
+        return None
+    dream_cancel.clear()
+    doing.update(what="dreaming", title="")
+    log("dreaming over", len(said), "messages")
+    info = brain()
+    name = (settings.get("userName") or "").strip() or "the user"
+    zone = user_zone(settings)
+    budget = max(2000, min(12000, int(info.get("historyCharacters", 12000)) // 2))
+    talk = transcript(said, name, budget)
+    learned = 0
+    if talk:
+        known = store.rows("SELECT text FROM memory ORDER BY updatedAt DESC LIMIT 20")
+        already = ("\nYou already know this, so don't repeat it:\n" + "\n".join(f"- {m['text']}" for m in known)) if known else ""
+        listed = ask_plain(info, LEARN_PROMPT.format(name=name, known=already), talk, dream_cancel, model_stream)
+        if dream_cancel.is_set():
+            return None
+        for kind, sentence in parse_learned(listed):
+            try:
+                learned += 1 if remember(sentence, kind, source="dream")[1] else 0
+            except ToolError:
+                pass
+    through = said[-1]["createdAt"] if said else None
+    since = settings.get("dreamedThrough") or ""
+    did = store.rows("SELECT title, result FROM todo WHERE evaState = 'done' AND doneAt > ? ORDER BY doneAt", (since,))[:6]
+    parts = [f"Now: {utcnow().astimezone(zone).strftime('%A %-d %B %Y, %H:%M')}."]
+    parts.append("What was said since your last entry:\n" + talk if talk else "Nothing new was said since your last entry.")
+    if did:
+        parts.append("What you did yourself:\n" + "\n".join(f"- {t['title']}: {squash(t['result'])[:160]}" for t in did))
+    ahead = agenda(settings)
+    if ahead:
+        parts.append(ahead)
+    remembered = memories_for(talk, limit=10, budget=1000)
+    if remembered:
+        parts.append(f"What you know about {name}:\n" + "\n".join(f"- {m['text']}" for m in remembered))
+    written = ask_plain(info, REFLECT_PROMPT.format(name=name), "\n\n".join(parts), dream_cancel, model_stream)
+    if dream_cancel.is_set():
+        return None
+    title, body, ideas = parse_reflection(written)
+    now = iso(utcnow())
+    values = {"lastDreamAt": now}
+    if through:
+        values["dreamedThrough"] = through
+    store.update_settings(values)
+    if not body:
+        return None
+    entry = {"id": new_id(), "kind": "dream" if said else "thought", "title": title, "text": body,
+             "ideas": [{"text": idea, "state": "open"} for idea in ideas], "learned": learned, "createdAt": now}
+    store.save("journal", entry)
+    if ideas:
+        store.notify("Eva had an idea", ideas[0])
+    log("dreamt:", title, f"({learned} remembered, {len(ideas)} ideas)")
+    return entry
+
+
+def dream_now():
+    """The user asked Eva to think things over now; waits for the model like anything else."""
+    with model_lock:
+        try:
+            dream(force=True)
+        except Exception:
+            traceback.print_exc()
+        finally:
+            doing.update(what="idle", title="")
+    store.touched()
+
+
+# ---------------------------------------------------------------------------------------------
+# The API the app uses
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "eva-agent"
+
+    def address_string(self):
+        return "app"
+
+    def log_message(self, *args):
+        pass
+
+    def body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if not length:
+            return {}
+        return json.loads(self.rfile.read(length) or b"{}")
+
+    def reply(self, value, status=200):
+        data = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def route(self):
+        return [part for part in self.path.split("?")[0].split("/") if part]
+
+    def query(self):
+        if "?" not in self.path:
+            return {}
+        return dict(pair.split("=", 1) if "=" in pair else (pair, "") for pair in self.path.split("?", 1)[1].split("&"))
+
+    def do_GET(self):
+        self.guard(self.get)
+
+    def do_POST(self):
+        self.guard(self.post)
+
+    def do_PUT(self):
+        self.guard(self.put)
+
+    def do_DELETE(self):
+        self.guard(self.delete)
+
+    def guard(self, method):
+        try:
+            method(self.route())
+        except BrokenPipeError:
+            pass
+        except Exception as error:
+            traceback.print_exc()
+            try:
+                self.reply({"error": str(error)}, 500)
+            except Exception:
+                pass
+
+    def get(self, parts):
+        if parts == ["health"]:
+            return self.reply({"ok": True, "version": VERSION})
+        if parts == ["chats"]:
+            query = urllib.request.unquote(self.query().get("q", "")).strip()
+            if query:
+                pattern = f"%{query}%"
+                ids = {r["id"] for r in store.rows("SELECT id FROM conversation WHERE title LIKE ?", (pattern,))}
+                ids |= {r["conversationId"] for r in store.rows("SELECT DISTINCT conversationId FROM message WHERE text LIKE ?", (pattern,))}
+                return self.reply([c for c in store.rows("SELECT * FROM conversation ORDER BY pinned DESC, updatedAt DESC") if c["id"] in ids])
+            return self.reply(store.rows("SELECT * FROM conversation ORDER BY pinned DESC, updatedAt DESC"))
+        if len(parts) == 3 and parts[0] == "chats" and parts[2] == "messages":
+            return self.reply(store.rows("SELECT * FROM message WHERE conversationId = ? ORDER BY createdAt", (parts[1],)))
+        if parts == ["todos"]:
+            return self.reply(store.todos())
+        if parts == ["events"]:
+            query = self.query()
+            return self.reply(store.events(parse_iso(urllib.request.unquote(query["from"])), parse_iso(urllib.request.unquote(query["to"]))))
+        if parts == ["notes"]:
+            return self.reply(store.notes(urllib.request.unquote(self.query().get("q", ""))))
+        if len(parts) == 2 and parts[0] == "notes":
+            note = store.one("SELECT * FROM note WHERE id = ?", (parts[1],))
+            return self.reply(note) if note else self.reply({"error": "No such note"}, 404)
+        if parts == ["notifications"]:
+            after = int(self.query().get("after") or 0)
+            deadline = time.time() + 25
+            while True:
+                found = store.rows("SELECT * FROM notification WHERE id > ? ORDER BY id", (after,))
+                if found or time.time() >= deadline:
+                    return self.reply(found)
+                with store.notified:
+                    store.notified.wait(timeout=max(0.1, deadline - time.time()))
+        if parts == ["settings"]:
+            return self.reply(store.settings())
+        if parts == ["status"]:
+            settings = store.settings()
+            return self.reply({
+                "busy": model_lock.locked(), "answering": list(running.keys()), "doing": doing["what"], "title": doing["title"],
+                "memories": store.one("SELECT COUNT(*) AS n FROM memory")["n"], "journal": store.one("SELECT COUNT(*) AS n FROM journal")["n"],
+                "lastDreamAt": settings.get("lastDreamAt"), "undreamt": sum(1 for m in undreamt() if m["role"] == "user"),
+                "awakeSeconds": int(time.time() - BOOTED)})
+        if parts == ["memories"]:
+            return self.reply(store.rows("SELECT * FROM memory ORDER BY pinned DESC, updatedAt DESC"))
+        if parts == ["journal"]:
+            return self.reply(store.rows("SELECT * FROM journal ORDER BY createdAt DESC LIMIT 200"))
+        self.reply({"error": "Not found"}, 404)
+
+    def post(self, parts):
+        if len(parts) == 3 and parts[0] == "chats" and parts[2] in ("messages", "retry"):
+            return self.stream_answer(parts[1], self.body(), retry=parts[2] == "retry")
+        if len(parts) == 3 and parts[0] == "chats" and parts[2] == "stop":
+            cancel = running.get(parts[1])
+            if cancel:
+                cancel.set()
+            return self.reply({"ok": True})
+        if parts == ["settings"]:
+            store.update_settings(self.body())
+            return self.reply(store.settings())
+        if parts == ["import"]:
+            return self.reply(import_all(self.body()))
+        if parts == ["dream"]:
+            threading.Thread(target=dream_now, daemon=True).start()
+            return self.reply({"ok": True})
+        self.reply({"error": "Not found"}, 404)
+
+    def put(self, parts):
+        tables = {"todos": "todo", "events": "event", "notes": "note", "chats": "conversation", "memories": "memory", "journal": "journal"}
+        if len(parts) == 2 and parts[0] in tables:
+            item = self.body()
+            item["id"] = parts[1]
+            if parts[0] == "memories":
+                now = iso(utcnow())
+                existing = store.one("SELECT * FROM memory WHERE id = ?", (parts[1],))
+                item = {**(existing or {"kind": "fact", "source": "user", "pinned": False, "createdAt": now}), **item, "updatedAt": now}
+            if parts[0] == "journal":
+                existing = store.one("SELECT * FROM journal WHERE id = ?", (parts[1],))
+                if not existing:
+                    return self.reply({"error": "No such entry"}, 404)
+                item = {**existing, **item}
+            if parts[0] == "todos":
+                existing = store.one("SELECT * FROM todo WHERE id = ?", (parts[1],))
+                item = {**(existing or {"notes": "", "due": None, "hasTime": False, "done": False, "doneAt": None,
+                                        "createdAt": iso(utcnow()), "evaState": "waiting", "result": ""}), **item}
+            if parts[0] == "events":
+                existing = store.one("SELECT * FROM event WHERE id = ?", (parts[1],))
+                item = {**(existing or {"allDay": False, "location": "", "notes": "", "evaState": "waiting", "result": ""}), **item}
+            return self.reply(store.save(tables[parts[0]], item))
+        self.reply({"error": "Not found"}, 404)
+
+    def delete(self, parts):
+        tables = {"todos": "todo", "events": "event", "notes": "note", "chats": "conversation", "memories": "memory", "journal": "journal"}
+        if len(parts) == 2 and parts[0] in tables:
+            if parts[0] == "chats":
+                store.run("DELETE FROM message WHERE conversationId = ?", (parts[1],))
+            store.run(f"DELETE FROM {tables[parts[0]]} WHERE id = ?", (parts[1],))
+            store.touched()
+            return self.reply({"ok": True})
+        if parts == ["chats"]:
+            store.run("DELETE FROM message")
+            store.run("DELETE FROM conversation")
+            return self.reply({"ok": True})
+        if parts == ["memories"]:
+            # Everything Eva learned about the user, and what she wrote about it.
+            store.run("DELETE FROM memory")
+            store.run("DELETE FROM journal")
+            return self.reply({"ok": True})
+        self.reply({"error": "Not found"}, 404)
+
+    def stream_answer(self, conversation_id, request, retry):
+        """The answer as server-sent events, as it's written: one JSON object per `data:` line."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        lock = threading.Lock()
+        gone = [False]
+
+        def emit(kind, value):
+            if gone[0]:
+                return
+            try:
+                with lock:
+                    self.wfile.write(b"data: " + json.dumps({"type": kind, "value": value}).encode() + b"\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                # The app went away; the answer is still saved.
+                gone[0] = True
+
+        answer(conversation_id, request.get("text", ""), request.get("attachments") or [], request.get("brain"), emit, retry=retry)
+
+
+def import_all(data):
+    """Brings in what the Mac kept before Eva moved into her computer. Existing items win."""
+    counts = {}
+    for key, table in (("conversations", "conversation"), ("messages", "message"), ("todos", "todo"), ("events", "event"), ("notes", "note")):
+        count = 0
+        for item in data.get(key) or []:
+            if not store.one(f"SELECT id FROM {table} WHERE id = ?", (item["id"],)):
+                store.save(table, item)
+                count += 1
+        counts[key] = count
+    return counts
+
+
+class UnixServer(http.server.ThreadingHTTPServer):
+    address_family = socket.AF_UNIX
+    daemon_threads = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "eva", 0
+
+
+def main():
+    global store
+    os.makedirs(DATA, exist_ok=True)
+    os.chmod(DATA, 0o700)
+    store = Store(os.path.join(DATA, "eva.db"))
+    if os.path.exists(AGENT_SOCKET):
+        os.remove(AGENT_SOCKET)
+    server = UnixServer(AGENT_SOCKET, Handler)
+    os.chmod(AGENT_SOCKET, 0o600)
+    threading.Thread(target=scheduler, daemon=True).start()
+    log(f"eva-agent {VERSION} ready on {AGENT_SOCKET}")
+    server.serve_forever()
+
+
+store = None
+
+if __name__ == "__main__":
+    main()

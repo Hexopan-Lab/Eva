@@ -1,0 +1,152 @@
+---
+/** A faithful, static recreation of Eva's main window. It recolors with the page theme. */
+import Face from "./Face.astro";
+
+const bots = [
+  { name: "Nova", preview: "Running python…", time: "", mood: "thinking", dot: "var(--glow)", selected: true },
+  { name: "Eva", preview: "You: Plan my week around the launch", time: "9:41", mood: "idle", dot: "var(--ok)" },
+  { name: "Scout", preview: "Waiting for you", time: "", mood: "attention", dot: "var(--attn)", alert: true },
+  { name: "Quill", preview: "Off", time: "Mon", mood: "idle", dot: "var(--fg-3)" },
+] as const;
+---
+<div
+  class="relative overflow-hidden rounded-[22px] border border-line-strong bg-bg text-left shadow-[0_40px_120px_-30px_rgb(0_0_0/0.55)]"
+  role="img"
+  aria-label="Eva's window: a sidebar of bots, a chat where the bot Nova runs commands in its own computer, and an inspector with its CPU and memory"
+>
+  <div class="grid grid-cols-1 md:grid-cols-[210px_1fr] xl:grid-cols-[210px_1fr_230px]">
+    <!-- Sidebar -->
+    <aside class="hidden border-r border-line bg-sidebar md:block" aria-hidden="true">
+      <div class="flex h-11 items-center gap-2 px-4">
+        <span class="size-3 rounded-full bg-[#ff5f57]"></span>
+        <span class="size-3 rounded-full bg-[#febc2e]"></span>
+        <span class="size-3 rounded-full bg-[#28c840]"></span>
+        <span class="ml-auto text-lg leading-none text-fg-3">+</span>
+      </div>
+      <div class="mx-2.5 mb-2 flex h-7 items-center gap-2 rounded-lg bg-fg/[0.04] px-2.5 text-[12px] text-fg-3">
+        <svg class="size-3" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7" cy="7" r="5"/><path d="m11 11 3 3"/></svg>
+        Search
+      </div>
+      <ul class="space-y-px px-2">
+        {bots.map((bot, i) => (
+          <li class:list={["flex items-center gap-2.5 rounded-[9px] px-2 py-2", "selected" in bot && bot.selected && "bg-fg/[0.07]"]}>
+            <Face size={26} mood={bot.mood} dot={bot.dot} delay={`${i * 1.3}s`} />
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-1.5">
+                <span class="truncate text-[12.5px] font-medium text-fg">{bot.name}</span>
+                <span class="ml-auto text-[10.5px] text-fg-3">{bot.time}</span>
+                {"alert" in bot && <span class="size-1.5 rounded-full bg-attn"></span>}
+              </div>
+              <p class:list={["truncate text-[11px]", "alert" in bot ? "text-attn" : "text-fg-3"]}>{bot.preview}</p>
+            </div>
+          </li>
+        ))}
+      </ul>
+      <div class="mt-24 flex items-center gap-2 border-t border-transparent px-4 py-3 text-[11px] text-fg-2">
+        <span class="size-1.5 rounded-full bg-ok"></span> 3 running
+      </div>
+    </aside>
+
+    <!-- Chat -->
+    <section class="flex min-w-0 flex-col" aria-hidden="true">
+      <header class="flex h-14 items-center gap-3 border-b border-line px-4">
+        <Face size={32} mood="thinking" />
+        <div class="min-w-0">
+          <div class="flex items-center gap-2 text-[14px] font-semibold text-fg">
+            Nova <span class="text-fg-3">•</span>
+            <span class="truncate font-mono text-[11px] font-normal text-fg-2">Software Engineer</span>
+          </div>
+          <div class="flex items-center gap-1.5 font-mono text-[10.5px] text-fg-2">
+            <span class="pulse size-1.5 rounded-full bg-glow text-glow"></span> running python
+          </div>
+        </div>
+        <span class="ml-auto hidden items-center gap-1.5 rounded-full border border-line bg-recessed px-2.5 py-1 font-mono text-[10px] text-fg-2 sm:flex">
+          <span class="size-1.5 rounded-full bg-glow"></span> working
+        </span>
+      </header>
+
+      <div class="flex-1 space-y-3 px-4 py-4 sm:px-6">
+        <div class="flex justify-end">
+          <div class="max-w-[78%] rounded-2xl border border-line bg-surface-2 px-4 py-3 text-[13px] leading-relaxed text-fg">
+            Benchmark orjson against Python's json on a 50 MB file and tell me which one we should use.
+            <div class="mt-1.5 text-right font-mono text-[9.5px] text-fg-3">9:52 ✓</div>
+          </div>
+        </div>
+
+        <div class="flex gap-3">
+          <span class="grid size-7 flex-none place-items-center rounded-full border border-line-strong bg-surface font-mono text-[9.5px] font-bold text-fg">NO</span>
+          <div class="min-w-0 flex-1 space-y-2.5">
+            <div class="overflow-hidden rounded-xl border border-white/10 bg-term font-mono text-[11.5px]">
+              <div class="flex items-center px-3.5 pt-2.5 text-[10.5px] text-term-dim">
+                bot@nova:~ <span class="ml-auto font-bold text-term-fg">✓ done</span>
+              </div>
+              <div class="px-3.5 pt-1 text-term-dim">$ pip install orjson</div>
+              <div class="px-3.5 pb-2.5 pt-1 text-term-fg">Successfully installed orjson</div>
+            </div>
+            <div class="overflow-hidden rounded-xl border border-white/10 bg-term font-mono text-[11.5px]">
+              <div class="flex items-center px-3.5 pt-2.5 text-[10.5px] text-term-dim">
+                bot@nova:~ <span class="ml-auto font-bold text-term-fg">✓ done</span>
+              </div>
+              <div class="px-3.5 pt-1 text-term-dim">$ python bench.py data.json</div>
+              <div class="grid grid-cols-[auto_auto] justify-start gap-x-6 px-3.5 pb-2.5 pt-1 text-term-fg">
+                <span>json.loads</span><span>1.84 s</span>
+                <span>orjson.loads</span><span>0.31 s</span>
+              </div>
+            </div>
+            <div class="rounded-2xl border border-line bg-surface p-4">
+              <div class="flex items-center gap-2 text-[12.5px] font-semibold text-fg">
+                Nova <span class="ml-auto font-mono text-[9.5px] font-normal text-fg-3">9:53</span>
+              </div>
+              <div class="my-2.5 h-px bg-line"></div>
+              <p class="text-[13px] leading-relaxed text-fg">
+                <strong>Use orjson.</strong> It parsed the file about <strong>6× faster</strong> and returns the same
+                objects. I saved the script as <code class="rounded bg-recessed px-1 font-mono text-[11.5px]">~/outbox/bench.py</code> so you can rerun it.
+              </p>
+            </div>
+            <div class="flex items-center gap-3 rounded-xl border border-line bg-surface p-2.5 sm:max-w-[360px]">
+              <span class="grid size-8 place-items-center rounded-lg bg-surface-2 font-mono text-[11px] text-fg">{"{}"}</span>
+              <div class="min-w-0">
+                <div class="font-mono text-[12px] font-semibold text-fg">bench.py</div>
+                <div class="truncate font-mono text-[10px] text-fg-3">1.2 KB · ~/outbox/bench.py</div>
+              </div>
+              <span class="ml-auto rounded-lg bg-accent px-2.5 py-1.5 text-[11px] font-semibold text-on-accent">Download</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="px-4 pb-4 sm:px-6">
+        <div class="flex items-center gap-2.5 rounded-2xl border border-line bg-surface px-3 py-2.5 text-[13px] text-fg-3">
+          <span>📎</span>
+          <span class="flex-1 truncate">Message Nova, or / for commands</span>
+          <span class="grid size-7 place-items-center rounded-full bg-accent text-[11px] text-on-accent">➤</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Inspector -->
+    <aside class="hidden space-y-4 border-l border-line bg-sidebar p-4 xl:block" aria-hidden="true">
+      <div class="eyebrow !text-[9.5px]">Computer</div>
+      <div class="card space-y-3 !rounded-xl p-3 text-[11.5px]">
+        <div class="flex justify-between"><span class="text-fg-2">Status</span><span class="font-mono text-fg">Working</span></div>
+        <div class="flex justify-between"><span class="text-fg-2">Uptime</span><span class="font-mono text-fg">2h 14m</span></div>
+        <div>
+          <div class="flex justify-between"><span class="text-fg-2">CPU</span><span class="font-mono text-fg">38%</span></div>
+          <div class="mt-1.5 h-1 rounded-full bg-recessed"><div class="h-1 w-[38%] rounded-full bg-glow"></div></div>
+        </div>
+        <div>
+          <div class="flex justify-between"><span class="text-fg-2">Memory</span><span class="font-mono text-fg">1.1 / 2 GB</span></div>
+          <div class="mt-1.5 h-1 rounded-full bg-recessed"><div class="h-1 w-[55%] rounded-full bg-glow"></div></div>
+        </div>
+        <div class="flex justify-between"><span class="text-fg-2">Internet</span><span class="font-mono text-fg">On</span></div>
+      </div>
+      <div class="eyebrow !text-[9.5px]">Isolation</div>
+      <ul class="space-y-2 rounded-xl bg-recessed p-3 text-[10.5px] text-fg-2">
+        <li class="flex gap-2"><span class="text-ok">●</span> Own Linux computer</li>
+        <li class="flex gap-2"><span class="text-ok">●</span> No access to your files</li>
+        <li class="flex gap-2"><span class="text-ok">●</span> Your computer, home network and other bots blocked</li>
+        <li class="flex gap-2"><span class="text-ok">●</span> Stops when Eva quits</li>
+      </ul>
+    </aside>
+  </div>
+</div>

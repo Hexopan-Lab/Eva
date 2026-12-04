@@ -1,0 +1,343 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+
+/* The five palettes are the app's own (Sources/EvaApp/Design/Theme.swift). */
+:root,
+[data-theme="obsidian"] {
+  color-scheme: dark;
+  --bg: #0a0a0b;
+  --sidebar: #0d0d0f;
+  --surface: #141416;
+  --surface-2: #1b1b1f;
+  --recessed: rgb(0 0 0 / 0.32);
+  --line: rgb(255 255 255 / 0.08);
+  --line-strong: rgb(255 255 255 / 0.16);
+  --fg: #ededef;
+  --fg-2: #a1a1aa;
+  --fg-3: #6e6e76;
+  --accent: #ffffff;
+  --on-accent: #05080c;
+  --term: #050506;
+  --term-fg: #e4e4e7;
+  --term-dim: #8a8a93;
+  --ok: #10b981;
+  --warn: #f59e0b;
+  --bad: #ef4444;
+  --attn: #8b5cf6;
+  --glow: #00e5ff;
+}
+
+[data-theme="crystal"] {
+  color-scheme: light;
+  --bg: #fafafa;
+  --sidebar: #f5f5f6;
+  --surface: #ffffff;
+  --surface-2: #f3f4f6;
+  --recessed: rgb(0 0 0 / 0.04);
+  --line: rgb(0 0 0 / 0.08);
+  --line-strong: rgb(0 0 0 / 0.16);
+  --fg: #111827;
+  --fg-2: #6b7280;
+  --fg-3: #9ca3af;
+  --accent: #0a0a0a;
+  --on-accent: #ffffff;
+  --term: #0b0b0c;
+  --term-fg: #f4f4f5;
+  --term-dim: #9a9aa3;
+  --ok: #059669;
+  --warn: #d97706;
+  --bad: #dc2626;
+  --attn: #7c3aed;
+  --glow: #0891b2;
+}
+
+[data-theme="midnight"] {
+  color-scheme: dark;
+  --bg: #0b1020;
+  --sidebar: #0e1428;
+  --surface: #141b33;
+  --surface-2: #1b2340;
+  --recessed: rgb(0 0 0 / 0.3);
+  --line: rgb(255 255 255 / 0.08);
+  --line-strong: rgb(255 255 255 / 0.16);
+  --fg: #e6eaf5;
+  --fg-2: #9aa4c0;
+  --fg-3: #66708c;
+  --accent: #7aa2ff;
+  --on-accent: #0b1020;
+  --term: #070b16;
+  --term-fg: #e4e8f2;
+  --term-dim: #8790aa;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --bad: #f87171;
+  --attn: #a78bfa;
+  --glow: #60a5fa;
+}
+
+[data-theme="ember"] {
+  color-scheme: dark;
+  --bg: #14100d;
+  --sidebar: #18130f;
+  --surface: #201914;
+  --surface-2: #2a211a;
+  --recessed: rgb(0 0 0 / 0.3);
+  --line: rgb(255 255 255 / 0.08);
+  --line-strong: rgb(255 255 255 / 0.16);
+  --fg: #f3eae0;
+  --fg-2: #bfae9c;
+  --fg-3: #857565;
+  --accent: #f59e0b;
+  --on-accent: #1a1208;
+  --term: #0d0a08;
+  --term-fg: #f0e6da;
+  --term-dim: #9a8a78;
+  --ok: #84cc16;
+  --warn: #f59e0b;
+  --bad: #ef4444;
+  --attn: #f472b6;
+  --glow: #fb923c;
+}
+
+[data-theme="sand"] {
+  color-scheme: light;
+  --bg: #faf7f2;
+  --sidebar: #f3eee6;
+  --surface: #fffdf9;
+  --surface-2: #f1ebe1;
+  --recessed: rgb(0 0 0 / 0.04);
+  --line: rgb(0 0 0 / 0.08);
+  --line-strong: rgb(0 0 0 / 0.16);
+  --fg: #2b2118;
+  --fg-2: #6e5f50;
+  --fg-3: #a39484;
+  --accent: #c2410c;
+  --on-accent: #ffffff;
+  --term: #1c1712;
+  --term-fg: #f3ede4;
+  --term-dim: #a0958a;
+  --ok: #15803d;
+  --warn: #b45309;
+  --bad: #b91c1c;
+  --attn: #9333ea;
+  --glow: #c2410c;
+}
+
+@theme inline {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, monospace;
+
+  --color-bg: var(--bg);
+  --color-sidebar: var(--sidebar);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-recessed: var(--recessed);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--fg);
+  --color-fg-2: var(--fg-2);
+  --color-fg-3: var(--fg-3);
+  --color-accent: var(--accent);
+  --color-on-accent: var(--on-accent);
+  --color-term: var(--term);
+  --color-term-fg: var(--term-fg);
+  --color-term-dim: var(--term-dim);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-bad: var(--bad);
+  --color-attn: var(--attn);
+  --color-glow: var(--glow);
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    scroll-padding-top: 5rem;
+  }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-sans);
+    font-feature-settings: "cv11", "ss01";
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--glow) 35%, transparent);
+  }
+  :focus-visible {
+    outline: 2px solid var(--glow);
+    outline-offset: 3px;
+    border-radius: 6px;
+  }
+}
+
+@layer components {
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 1.25rem;
+  }
+  .eyebrow {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 500;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--fg-3);
+  }
+  .btn-primary {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    border-radius: 0.75rem;
+    padding: 0.7rem 1.15rem;
+    font-weight: 600;
+    font-size: 0.95rem;
+    background: var(--accent);
+    color: var(--on-accent);
+    transition: transform 160ms ease, opacity 160ms ease;
+  }
+  .btn-primary:hover {
+    transform: translateY(-1px);
+    opacity: 0.92;
+  }
+  .btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    border-radius: 0.75rem;
+    padding: 0.7rem 1.15rem;
+    font-weight: 500;
+    font-size: 0.95rem;
+    color: var(--fg);
+    background: color-mix(in oklab, var(--fg) 6%, transparent);
+    border: 1px solid color-mix(in oklab, var(--fg) 12%, transparent);
+    transition: background 160ms ease;
+  }
+  .btn-secondary:hover {
+    background: color-mix(in oklab, var(--fg) 11%, transparent);
+  }
+  .glow-text {
+    background: linear-gradient(100deg, var(--fg) 20%, var(--glow) 55%, var(--attn) 90%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .grid-bg {
+    background-image:
+      linear-gradient(var(--line) 1px, transparent 1px),
+      linear-gradient(90deg, var(--line) 1px, transparent 1px);
+    background-size: 56px 56px;
+    mask-image: radial-gradient(ellipse 70% 60% at 50% 0%, black 30%, transparent 75%);
+  }
+}
+
+/* The Eva face: a white tile, a glossy black face and two eyes that blink. */
+.face {
+  position: relative;
+  flex: none;
+  width: var(--size, 36px);
+  height: var(--size, 36px);
+  border-radius: 26%;
+  background: linear-gradient(180deg, #ffffff, #e6e9f0);
+  box-shadow: inset 0 0 0 max(0.5px, calc(var(--size, 36px) / 80)) rgb(0 0 0 / 0.08);
+}
+.face::before {
+  content: "";
+  position: absolute;
+  left: 13%;
+  top: 22.5%;
+  width: 74%;
+  height: 55%;
+  border-radius: 50%;
+  background: radial-gradient(ellipse 80% 45% at 50% 18%, rgb(255 255 255 / 0.2), transparent 70%), #0f0f10;
+}
+.face .eyes {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(var(--size, 36px) * 0.06);
+  animation: blink 5.5s infinite;
+  animation-delay: var(--delay, 0s);
+}
+.face .eyes i {
+  width: calc(var(--size, 36px) * 0.12);
+  height: calc(var(--size, 36px) * 0.12);
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 0 calc(var(--size, 36px) * 0.05) rgb(255 255 255 / 0.9);
+}
+.face[data-mood="thinking"] .eyes i {
+  background: var(--glow);
+  box-shadow: 0 0 calc(var(--size, 36px) * 0.08) var(--glow);
+}
+.face[data-mood="attention"] .eyes i {
+  background: var(--attn);
+  box-shadow: 0 0 calc(var(--size, 36px) * 0.08) var(--attn);
+}
+.face .dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: calc(var(--size, 36px) * 0.3);
+  height: calc(var(--size, 36px) * 0.3);
+  min-width: 7px;
+  min-height: 7px;
+  border-radius: 50%;
+  background: var(--dot, var(--ok));
+  box-shadow: 0 0 0 2px var(--sidebar);
+}
+@keyframes blink {
+  0%, 92%, 100% { transform: scaleY(1); }
+  95% { transform: scaleY(0.1); }
+}
+
+.pulse {
+  animation: pulse 1.6s ease-out infinite;
+}
+@keyframes pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in oklab, currentColor 55%, transparent); }
+  100% { box-shadow: 0 0 0 7px transparent; }
+}
+
+.typing i {
+  animation: typing 1.2s infinite;
+}
+.typing i:nth-child(2) { animation-delay: 0.4s; }
+.typing i:nth-child(3) { animation-delay: 0.8s; }
+@keyframes typing {
+  0%, 100% { opacity: 0.3; }
+  33% { opacity: 1; }
+}
+
+/* Sections rise in as they scroll into view: CSS scroll-driven animations, no JS. */
+@supports (animation-timeline: view()) {
+  .reveal {
+    animation: reveal linear both;
+    animation-timeline: view();
+    animation-range: entry 0% entry 45%;
+  }
+}
+@keyframes reveal {
+  from { opacity: 0; transform: translateY(28px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Theme changes cross-fade with the View Transitions API. */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 420ms;
+  animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,87 @@
+#!/bin/sh
+# eva-firewall — the network rules of Eva's computer.
+#
+# Eva runs this first on every boot, from a fresh read-only copy of the base computer
+# (chroot into /run/eva/base), so nothing changed on its own disk — even as root —
+# can alter or skip it. It is the only step with the power to change
+# the network; everything after it runs without that power.
+#
+#   Allowed:  the internet, through the Mac's connection (IPv4).
+#   Blocked:  the Mac, the home network, special-purpose ranges, all IPv6.
+#
+# Environment from Eva: EVA_INTERNET=1|0, EVA_DNS=<gateway IP>
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+log() { echo "[eva-firewall] $*"; }
+
+if [ "${EVA_INTERNET:-0}" != "1" ]; then
+  log "no network card"
+  exit 0
+fi
+
+# The copy is read-only; iptables needs a writable /run for its lock (and /run/null
+# stands in for /dev/null, which the copy does not have).
+mount -t tmpfs -o size=1m,mode=0755 tmpfs /run
+trap 'umount /run || true' EXIT
+QUIET=/run/null
+
+works() { "$1" -w -L -n >"$QUIET" 2>&1; }
+IPT=""
+for candidate in iptables iptables-legacy; do
+  if works "$candidate"; then IPT=$candidate; break; fi
+done
+IP6T=""
+for candidate in ip6tables ip6tables-legacy; do
+  if works "$candidate"; then IP6T=$candidate; break; fi
+done
+if [ -z "$IPT" ]; then
+  log "FATAL: firewall unavailable; refusing to start with internet access"
+  exit 70
+fi
+
+$IPT -w -F
+$IPT -w -X
+$IPT -w -P INPUT DROP
+$IPT -w -P FORWARD DROP
+$IPT -w -P OUTPUT ACCEPT
+$IPT -w -A INPUT -i lo -j ACCEPT
+$IPT -w -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+$IPT -w -A OUTPUT -o lo -j ACCEPT
+$IPT -w -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+if [ -n "${EVA_DNS:-}" ]; then
+  $IPT -w -A OUTPUT -d "$EVA_DNS" -p udp --dport 53 -j ACCEPT
+  $IPT -w -A OUTPUT -d "$EVA_DNS" -p tcp --dport 53 -j ACCEPT
+fi
+# Private, local and special-purpose ranges: the Mac and the LAN.
+for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 \
+           192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 \
+           203.0.113.0/24 224.0.0.0/4 240.0.0.0/4; do
+  $IPT -w -A OUTPUT -d "$net" -j REJECT
+done
+
+# IPv6 is never used. The Mac's virtual network still hands out an IPv6 address and route,
+# so turn IPv6 off on the network card: programs then see only IPv4 addresses. Programs
+# that tried a blocked IPv6 address would otherwise wait forever.
+mount -t proc proc /proc 2>"$QUIET" || log "could not reach IPv6 settings; IPv6 stays blocked by the rules below"
+trap 'umount /proc || true; umount /run || true' EXIT
+for setting in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+  case "$setting" in */conf/lo/*|*/conf/all/*) continue ;; esac  # keep ::1 for local programs
+  echo 1 > "$setting" 2>"$QUIET" || true
+done
+# Should any IPv6 remain, refuse it at once rather than let connections hang.
+if [ -n "$IP6T" ]; then
+  $IP6T -w -F
+  $IP6T -w -X
+  $IP6T -w -P INPUT DROP
+  $IP6T -w -P FORWARD DROP
+  $IP6T -w -P OUTPUT DROP
+  $IP6T -w -A INPUT -i lo -j ACCEPT
+  $IP6T -w -A OUTPUT -o lo -j ACCEPT
+  $IP6T -w -A OUTPUT -j REJECT
+elif ip -6 -o addr show 2>"$QUIET" | grep -qv ' lo '; then
+  log "FATAL: IPv6 cannot be blocked; refusing to start with internet access"
+  exit 71
+fi
+
+log "firewall on ($IPT${IP6T:+, $IP6T}): internet allowed; Mac, home network and IPv6 blocked"

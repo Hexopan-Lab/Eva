@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>We gave every AI agent its own computer — and locked the door</title>
+  <meta name="description" content="Eva is an open-source app from Hexopan Lab that gives every AI bot its own sandboxed Linux computer, on macOS and now on Linux. Bots can use the internet, but never see your files, your network or each other.">
+  <meta name="author" content="Hexopan Lab">
+  <meta property="og:title" content="We gave every AI agent its own computer — and locked the door">
+  <meta property="og:description" content="Eva, open source from Hexopan Lab: private AI bots on macOS and Linux, each with its own computer.">
+  <meta property="og:image" content="images/01-eva-chat.png">
+  <meta property="og:type" content="article">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/png" href="../../favicon.png">
+  <!-- Reading styles for previewing this file in a browser. Medium ignores them and uses its own. -->
+  <style>
+    body { max-width: 720px; margin: 64px auto; padding: 0 20px; font: 20px/1.6 Charter, Georgia, serif; color: #242424; background: #fff; }
+    h1 { font: 700 42px/1.2 -apple-system, "Segoe UI", Inter, sans-serif; letter-spacing: -0.02em; margin: 0 0 12px; }
+    h2 { font: 700 28px/1.25 -apple-system, "Segoe UI", Inter, sans-serif; margin: 56px 0 8px; }
+    h3 { font: 700 22px/1.3 -apple-system, "Segoe UI", Inter, sans-serif; margin: 36px 0 4px; }
+    .subtitle { font: 400 22px/1.45 -apple-system, "Segoe UI", Inter, sans-serif; color: #6b6b6b; margin: 0 0 28px; }
+    .byline { font: 14px -apple-system, "Segoe UI", Inter, sans-serif; color: #6b6b6b; border-bottom: 1px solid #eee; padding-bottom: 20px; margin-bottom: 32px; }
+    figure { margin: 40px -60px; }
+    figure img { width: 100%; height: auto; display: block; border-radius: 6px; }
+    figcaption { font: 14px/1.4 -apple-system, "Segoe UI", Inter, sans-serif; color: #6b6b6b; text-align: center; margin-top: 10px; }
+    blockquote { border-left: 3px solid #242424; margin: 32px 0; padding-left: 20px; font-style: italic; }
+    pre { background: #f2f2f2; padding: 18px 20px; border-radius: 4px; font: 15px/1.6 Menlo, Consolas, monospace; overflow-x: auto; }
+    code { background: #f2f2f2; padding: 2px 5px; border-radius: 3px; font: 0.85em Menlo, Consolas, monospace; }
+    pre code { background: none; padding: 0; }
+    a { color: inherit; }
+    hr { border: 0; text-align: center; margin: 48px 0; }
+    hr::before { content: "· · ·"; letter-spacing: 1em; color: #999; }
+    @media (max-width: 860px) { figure { margin: 32px 0; } }
+  </style>
+</head>
+<body>
+<article>
+
+<h1>We gave every AI agent its own computer — and locked the door</h1>
+<p class="subtitle">Eva is an open-source app from Hexopan Lab that runs private AI bots on your Mac and, now, on Linux. Each bot gets a real Linux computer of its own. It can use the internet. It can never see your files, your network or the other bots.</p>
+<p class="byline">By <a href="https://github.com/Hexopan-Lab">Hexopan Lab</a> · Open source on <a href="https://github.com/Hexopan-Lab/eva">GitHub</a> · <a href="https://github.com/sponsors/Hexopan-Lab">Sponsor</a></p>
+
+<figure>
+  <img src="images/01-eva-chat.png" alt="Eva's window: a sidebar of bots, a chat where the bot Nova built and tested a small Python project, and an inspector showing its CPU, memory, files and activity." width="2000" height="1313">
+  <figcaption>Nova, a software-engineer bot, built a tiny weather CLI, ran its tests and handed back a zip, all inside its own computer.</figcaption>
+</figure>
+
+<p>AI agents got good at doing things. They write code and run it, install packages, browse the web, fix the tests they broke. To be useful they need a computer.</p>
+
+<p>The obvious computer to hand them is yours, and that is exactly the problem. An agent with a shell on your laptop can read your SSH keys, your browser profile and every document you own. It can reach your router and your NAS, and if it is having a bad day, it can run <code>rm -rf</code> in the wrong folder. "Ask before every command" makes it safe, but also too slow to be worth it.</p>
+
+<p>We wanted both: agents that are allowed to do real work, and a hard wall around everything else. So we built <strong>Eva</strong>.</p>
+
+<h2>One bot, one computer</h2>
+
+<p>Every bot in Eva gets its own Debian Linux computer: its own disk, its own network and its own firewall. On a Mac, that computer is a lightweight virtual machine with its own kernel (Apple's Containerization framework). On Linux, it is a locked-down Podman or Docker container. A new bot is ready in a few seconds.</p>
+
+<p>Inside runs <a href="https://github.com/NousResearch/hermes-agent">Hermes Agent</a> by Nous Research. It plans, uses tools, keeps long-term memory and learns reusable skills. You talk to it like any chat app. Every command it runs streams into the conversation as a terminal block, so you see what it is doing while it does it.</p>
+
+<p>Inside its computer, a bot is root. It can <code>apt-get install</code> whatever it needs, compile things, run servers and keep files between restarts. Outside it, it has nothing.</p>
+
+<h2>What "isolated" actually means</h2>
+
+<figure>
+  <img src="images/02-isolation-diagram.png" alt="Diagram: Eva and its key broker on your computer; a bot's computer connected to Eva by two private sockets; a firewall that allows the internet and blocks your computer, your home network and other bots." width="2000" height="857">
+  <figcaption>A bot's only links to your computer are two private sockets: the chat, and Eva's key broker.</figcaption>
+</figure>
+
+<p>"Sandboxed" is easy to claim, so here is exactly what a bot gets and doesn't get:</p>
+
+<ul>
+  <li><strong>No folder of yours is shared with it.</strong> Its disk is a file (or a container layer) in Eva's data folder. The only way in is a file you drop into its <code>~/inbox</code>. The only way out is its <code>~/outbox</code>, which you download from on purpose.</li>
+  <li><strong>Internet, and nothing else.</strong> The firewall rejects private, loopback, link-local, carrier-grade NAT and multicast ranges. That covers your computer, your home network and the other bots. DNS goes only to the bot's own gateway, and IPv6 is off. Turn internet access off and the bot has no network card at all.</li>
+  <li><strong>Root inside, but no power outside.</strong> Bots start without the Linux capabilities for firewall changes, raw packets, mounts, kernel modules or tracing. Without root access, a bot runs as a plain user with every privilege dropped.</li>
+  <li><strong>A firewall the bot can't keep broken.</strong> Eva applies the network rules first, on every start, from a pristine copy of the base computer that the bot can't touch: a read-only disk on the Mac, a separate helper container on Linux. A bot that replaced its own <code>iptables</code> as root gets the firewall back on its next start. If the firewall can't be applied, the bot doesn't start.</li>
+  <li><strong>Nothing left running.</strong> Bots run only while Eva is open. Quit Eva and every bot computer shuts down. On Linux this holds even if Eva is killed outright.</li>
+</ul>
+
+<h2>You stay in charge</h2>
+
+<figure>
+  <img src="images/03-approval.png" alt="An approval card in Eva's light theme: Nova wants to run rm -rf on build folders, with Approve, Always allow and Deny buttons." width="2000" height="1313">
+  <figcaption>On "Ask first", anything risky arrives as a card. Eva also sends a notification if its window is in the background.</figcaption>
+</figure>
+
+<p>Each bot has an autonomy level. <strong>Ask first</strong> brings every flagged command to you. <strong>Balanced</strong> lets the agent's own reviewer decide what needs you. <strong>Autonomous</strong> just gets on with it, inside its own computer.</p>
+
+<p>Whatever you pick, nothing is hidden. Each bot keeps an activity log of messages, commands, tool calls, web fetches, approvals, file transfers and model calls, with tokens and cost. Beyond that:</p>
+
+<ul>
+  <li><code>/snapshot</code> saves a bot's entire computer in an instant, and <code>/rollback</code> takes it back.</li>
+  <li><strong>Duplicate</strong> gives a new bot a full copy of an existing one, installed programs included.</li>
+  <li><strong>Repair Computer</strong> moves a bot's home folder onto a fresh computer if something ever goes really wrong.</li>
+  <li>If the agent crashes, Eva restarts it with backoff. If it keeps crashing, Eva pauses the bot and tells you.</li>
+</ul>
+
+<h2>Any model, and your keys never leave home</h2>
+
+<figure>
+  <img src="images/04-bot-editor.png" alt="The bot editor: name, model source (Sign in from Terminal or API key or local model), instructions, and advanced settings for autonomy, CPUs, memory, internet access, root access and face color." width="2000" height="1313">
+  <figcaption>Each bot has its own model, instructions, resources and permissions.</figcaption>
+</figure>
+
+<p>By default, Eva holds no key at all. You open a bot's terminal, run <code>claude</code> and sign in, and Hermes picks up that login. The login lives on that bot's disk and nowhere else. Codex and other agents work the same way.</p>
+
+<p>If you'd rather use an API key (Claude, OpenAI, Gemini, Groq, Grok, DeepSeek, Mistral, OpenRouter, or any OpenAI-compatible server), add it once in Eva's settings. Here is the important part: <strong>the real key never enters the bot.</strong> The bot gets a stand-in key and an address of Eva's key broker. The broker checks the stand-in, swaps in the real key on your computer, streams the answer back and logs the call against that bot's daily budget. A bot that leaks its stand-in leaks nothing usable.</p>
+
+<p>The same broker lets bots use <strong>Ollama on your own machine</strong>, even a bot with internet access switched off. The broker allows the model API only, so a bot can't pull, delete or create models on your computer.</p>
+
+<h2>A terminal into any bot</h2>
+
+<figure>
+  <img src="images/05-terminal.png" alt="A root terminal in Nova's computer: ls shows inbox, outbox and weather; apt-get installs ffmpeg; iptables -F is refused; ls /Users and /home/ada fail because the host's folders don't exist inside." width="1720" height="880">
+  <figcaption>Root in its own computer: it can install anything, but it can't touch the firewall or see your files.</figcaption>
+</figure>
+
+<p>Sometimes you want to look around yourself. <strong>Open Terminal</strong> gives you a root shell in a running bot's computer, with the same limits as the bot. Use it to inspect files, install tools, or log the bot in to a service. Opening a terminal is itself recorded in the activity log.</p>
+
+<h2>New: Eva for Linux</h2>
+
+<p>Eva started as a native Mac app. Today it runs on Linux too, and it's the same app underneath.</p>
+
+<p>The key broker, the Hermes client, the database and the bot settings are literally the same source files on both platforms. Only the bot computer underneath changes. On Linux, each bot is a Podman (rootless, recommended) or Docker container:</p>
+
+<ul>
+  <li>Every capability that reaches beyond the container is dropped, along with new privileges. A process limit is set and IPv6 is switched off.</li>
+  <li>The firewall runs from a <strong>separate helper container</strong> made from the untouched base image. It shares only the bot's network, before anything on the bot's disk runs.</li>
+  <li>The container's first process is a tiny static program, mounted read-only from Eva, that holds a connection to Eva. If Eva quits or is killed, that connection closes and the bot's computer stops within seconds.</li>
+  <li>The interface is Eva's own window (GTK and WebKit) with a tray icon. It has the same five themes, the same chat, inspector, approvals and root terminal, and a strict content policy so nothing a bot writes can ever run as code in it.</li>
+</ul>
+
+<blockquote>A container shares your kernel, so it is a thinner wall than a virtual machine, and we say so plainly. Rootless Podman means that even a bot that escaped its container would still be inside your own unprivileged user.</blockquote>
+
+<h3>We don't promise isolation. We test it.</h3>
+
+<figure>
+  <img src="images/06-isolation-checks.png" alt="Terminal output of evactl probe and evactl admin with every check passing: no capabilities, no shared folders, IPv6 blocked, host and home network blocked, bots can't reach each other, and the firewall survives sabotage." width="2000" height="935">
+  <figcaption>Real output from Eva's own test tool, run against real containers on Linux.</figcaption>
+</figure>
+
+<p>Eva ships with <code>evactl</code>, a developer tool that boots throwaway bots and attacks its own walls. It checks that the bot holds no dangerous capabilities and can't see your folders or the container engine. It checks that IPv6, your computer, your home network and the other bots are all unreachable. It even has a root bot sabotage its own firewall tools and then restarts it, to prove the firewall comes back. The same checks exist for the Mac's virtual machines, and on Linux every one of them passes against real containers.</p>
+
+<h2>Made to live with</h2>
+
+<figure>
+  <img src="images/07-welcome.png" alt="Eva's welcome screen with templates: Personal Assistant, Software Engineer, Research Scout, Writer and Editor, and Custom." width="2000" height="1313">
+  <figcaption>Start from a template, or from a blank page.</figcaption>
+</figure>
+
+<p>Making a bot takes a name and a few lines of instructions. Templates cover the common jobs: Personal Assistant, Software Engineer, Research Scout and Writer &amp; Editor. Every bot gets a face that shows what it's doing. It blinks when idle, glances around while thinking, glows while working and pulses when it needs you.</p>
+
+<figure>
+  <img src="images/08-themes.png" alt="The same Eva window in five themes: Obsidian, Crystal, Midnight, Ember and Sand." width="2000" height="1028">
+  <figcaption>Five themes: Obsidian, Crystal, Midnight, Ember and Sand.</figcaption>
+</figure>
+
+<figure>
+  <img src="images/09-faces.png" alt="Twenty-one variations of Eva's face icon: happy, wink, sleepy, cool, thinking and more." width="1600" height="1066">
+  <figcaption>Pick Eva's icon from a whole set of faces, or use your own picture.</figcaption>
+</figure>
+
+<h2>Try it</h2>
+
+<p>Eva is free and open source. Every release on <a href="https://github.com/Hexopan-Lab/eva/releases">GitHub</a> has a Mac app and Linux packages. The first launch builds the bot computer image once, which takes a few minutes. After that, bots start in seconds.</p>
+
+<h3>On a Mac</h3>
+<p>You need an Apple silicon Mac with macOS 26 or newer. Open the <code>.dmg</code> and drag Eva to Applications, or build it from source:</p>
+<pre><code>xcode-select --install && brew install zstd
+git clone https://github.com/Hexopan-Lab/eva
+cd eva
+scripts/build-app.sh --install</code></pre>
+
+<h3>On Linux</h3>
+<p>You need Ubuntu 22.04 or newer, Debian 12 or newer, or similar, on x86-64 or ARM64.</p>
+<pre><code>sudo apt install podman
+sudo apt install ./eva_&lt;version&gt;_amd64.deb
+eva</code></pre>
+
+<p>Today Eva ships as a <code>.deb</code>. Packages for <code>.rpm</code>, Flatpak, Snap and AppImage are next, and they all build from the same staged layout.</p>
+
+<hr>
+
+<p>We think agents should get real computers, and that you should get real boundaries. Eva is our attempt at both, and it's open source, so you can read every line that decides what a bot may do.</p>
+
+<p>Star the repo, open an issue, or send a pull request: <a href="https://github.com/Hexopan-Lab/eva">github.com/Hexopan-Lab/eva</a>. We'd love to see what your bots build.</p>
+
+<p>If Eva is useful to you, you can support its development on <a href="https://github.com/sponsors/Hexopan-Lab">GitHub Sponsors</a>. Sponsorships go straight into the next platforms, more isolation testing and keeping Eva free.</p>
+
+<p><em>Eva is open source by <a href="https://github.com/Hexopan-Lab">Hexopan Lab</a>. Bots run <a href="https://github.com/NousResearch/hermes-agent">Hermes Agent</a> by Nous Research.</em></p>
+
+</article>
+</body>
+</html>

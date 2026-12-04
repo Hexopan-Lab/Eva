@@ -1,0 +1,20 @@
+---
+/** The Eva face, drawn in CSS like the app's avatar. */
+interface Props {
+  size?: number;
+  mood?: "idle" | "thinking" | "attention";
+  dot?: string;
+  delay?: string;
+  class?: string;
+}
+const { size = 36, mood = "idle", dot, delay = "0s", class: className = "" } = Astro.props;
+---
+<span
+  class:list={["face", className]}
+  data-mood={mood}
+  style={`--size:${size}px;--delay:${delay};${dot ? `--dot:${dot}` : ""}`}
+  aria-hidden="true"
+>
+  <span class="eyes"><i></i><i></i></span>
+  {dot && <span class="dot"></span>}
+</span>
